@@ -4,6 +4,8 @@ MQTV 是基于 [LibreSpark/LibreTV](https://github.com/LibreSpark/LibreTV) 二�
 
 本项目在 LibreTV 的基础上调整了首页、播放页和直播页，增加独立管理后台、统一源配置、资源目录定时刷新及项目内 Node drpyS 接入。MQTV 是独立维护的二次开发版本；原项目的官方站点、演示站和预构建镜像不代表本版本。
 
+- [MQTV-dektop](https://github.com/MaoLikeQvQ/MQTV-Desktop) 因web端感觉始终有些麻烦，所以基于资源我重新构建了桌面端应用，若是不想打开网页即可食用。
+
 ## 应用截图
 
 以下为 MQTV 当前版本的本地浏览器截图。首页推荐和视频内容取决于部署者配置的数据源，截图不代表所有第三方接口持续可用。
