@@ -1,0 +1,3 @@
+interface:
+  display_name: "MQTV 播放回归"
+  short_description: "按改动范围验证搜索、选源、换集续播、下载保存和直播切台"

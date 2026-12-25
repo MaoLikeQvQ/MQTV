@@ -1,0 +1,3 @@
+interface:
+  display_name: "MQTV 同步 LibreTV"
+  short_description: "预演上游合并并定位冲突，保留 MQTV 界面与后台，适配逻辑和新功能"

@@ -1,0 +1,3 @@
+interface:
+  display_name: "MQTV 发布排障"
+  short_description: "定位持续集成失败步骤，分别核对主站和 drpy 镜像及部署状态"
