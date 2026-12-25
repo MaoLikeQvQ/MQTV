@@ -1,6 +1,6 @@
 /** 服务端上游请求工具：超时、重试、安全跳转、JSON 解析 */
 
-import { checkLiveUrlAllowed, checkUpstreamAllowed } from './ssrf';
+import { allowLivePrivate, checkLiveUrlAllowed, checkUpstreamAllowed, runWithSSRFProtection } from './ssrf';
 
 export interface FetchOptions extends RequestInit {
   timeoutMs?: number;
@@ -13,6 +13,9 @@ export interface FetchOptions extends RequestInit {
   /**
    * 直播场景放行内网地址（自建 IPTV）：仅在部署者设置 LIVE_ALLOW_PRIVATE=1 时生效。
    * 校验复用 checkLiveUrlAllowed，与直播流代理使用同一把尺子。
+   *
+   * 本标志只选择「逐跳校验用哪把尺子」；连接层是否放行内网另由 allowLivePrivate()
+   * 决定（#980）。两者不是同一个开关，别再把本标志原样传给受保护作用域。
    */
   allowPrivate?: boolean;
 }
@@ -31,6 +34,9 @@ export interface SafeRedirectOptions {
   /**
    * 直播场景放行内网地址（自建 IPTV）：仅在部署者设置 LIVE_ALLOW_PRIVATE=1 时生效。
    * 校验复用 checkLiveUrlAllowed，与直播流代理使用同一把尺子。
+   *
+   * 本标志只选择「逐跳校验用哪把尺子」；连接层是否放行内网另由 allowLivePrivate()
+   * 决定（#980）。两者不是同一个开关，别再把本标志原样传给受保护作用域。
    */
   allowPrivate?: boolean;
   /**
@@ -39,6 +45,50 @@ export interface SafeRedirectOptions {
    * 超时触发即整链失败（内部 controller 已 abort，对齐直播路由原行为）。
    */
   headerTimeoutMs?: number;
+}
+
+/** 需要原样透传的中断/超时语义：调用方靠 name 判定「超时」，不能被包装成普通错误 */
+function isAbortOrTimeout(value: unknown): boolean {
+  if (!(value instanceof Error)) return false;
+  const code = (value as { code?: string }).code;
+  return value.name === 'TimeoutError' || value.name === 'AbortError'
+    || code === 'ABORT_ERR' || code === 'UND_ERR_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT'
+    || code === 'UND_ERR_BODY_TIMEOUT';
+}
+
+/**
+ * 归一化上游请求异常：
+ * 1. 连接层 SSRF 拦截 → 换成用户可读的拒绝原因；
+ * 2. 其余 `TypeError: fetch failed` → undici 把真实原因挂在 err.cause 上
+ *    （ENOTFOUND / EAI_AGAIN / ECONNREFUSED / 证书错误 / 跨版本 dispatcher 被拒…），
+ *    只把「fetch failed」抛给用户等于没有诊断信息（issue #969 的排查就卡在这里），
+ *    所以把 cause 的 code + message 提上来，同时保留 cause 链不丢原始对象；
+ * 3. 超时/主动中断原样抛出，别让调用方的 TimeoutError 判定落空。
+ */
+function normalizeSSRFError(err: unknown): never {
+  const cause = (err as { cause?: unknown } | undefined)?.cause;
+  if (
+    cause &&
+    typeof cause === 'object' &&
+    'code' in cause &&
+    (cause as { code?: string }).code === 'ERR_SSRF_BLOCKED'
+  ) {
+    const message = (cause as { message?: string }).message;
+    throw new Error(`连接目标被拒绝: ${message || '目标地址被拒绝'}`);
+  }
+
+  if (cause instanceof Error && !isAbortOrTimeout(cause) && !isAbortOrTimeout(err)) {
+    const code = (cause as { code?: string }).code;
+    const detail = [code, cause.message].filter(Boolean).join(' ');
+    if (detail) {
+      const wrapped = new Error(`上游请求失败: ${detail}`, { cause: err });
+      // 原始 cause 上的 code 同时挂到顶层，方便按码分类统计与调用方判断
+      if (code) (wrapped as Error & { code?: string }).code = code;
+      throw wrapped;
+    }
+  }
+
+  throw err;
 }
 
 /**
@@ -52,33 +102,45 @@ export async function fetchWithSafeRedirects(
   options: SafeRedirectOptions = {}
 ): Promise<FetchResult> {
   const { allowPrivate = false, headerTimeoutMs } = options;
-  let current = url;
-  // headerTimeout 超时即 abort 内部 controller；外部 signal（调用方死线/客户端断开）链入同一 controller
-  const controller = new AbortController();
-  if (init.signal) {
-    if (init.signal.aborted) controller.abort(init.signal.reason);
-    else init.signal.addEventListener('abort', () => controller.abort(init.signal?.reason), { once: true });
-  }
-  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-    const verdict = allowPrivate
-      ? await checkLiveUrlAllowed(current)
-      : await checkUpstreamAllowed(current);
-    if (!verdict.ok) {
-      throw new Error(`跳转目标被拒绝: ${verdict.reason}`);
+  // 两个角色必须分开（#980）：allowPrivate 只决定「逐跳用哪把尺子」（下方
+  // checkLiveUrlAllowed / checkUpstreamAllowed）；连接层是否放行内网要另看部署
+  // 开关 LIVE_ALLOW_PRIVATE。此前把 allowPrivate 原样传进受保护作用域，而直播
+  // 四个入口都无条件传 true，等于把 #941 那层连接时 DNS 校验在直播路径上整层
+  // 关掉——预检放行、连接时不再复查，rebinding 域名即可读回内网响应体。
+  // 取交集而非直接用开关：点播路径（allowPrivate=false）不受该开关影响，仍与
+  // 修复前一样严格，开关只作用于本来就声明走直播口径的调用方。
+  const connectAllowPrivate = allowPrivate && allowLivePrivate();
+  return runWithSSRFProtection({ allowPrivate: connectAllowPrivate }, async () => {
+    let current = url;
+    // headerTimeout 超时即 abort 内部 controller；外部 signal（调用方死线/客户端断开）链入同一 controller
+    const controller = new AbortController();
+    if (init.signal) {
+      if (init.signal.aborted) controller.abort(init.signal.reason);
+      else init.signal.addEventListener('abort', () => controller.abort(init.signal?.reason), { once: true });
     }
-    const timer = headerTimeoutMs ? setTimeout(() => controller.abort(), headerTimeoutMs) : null;
-    let res: Response;
-    try {
-      res = await fetch(current, { ...init, signal: controller.signal, redirect: 'manual' });
-    } finally {
-      if (timer) clearTimeout(timer);
+    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+      const verdict = allowPrivate
+        ? await checkLiveUrlAllowed(current)
+        : await checkUpstreamAllowed(current);
+      if (!verdict.ok) {
+        throw new Error(`跳转目标被拒绝: ${verdict.reason}`);
+      }
+      const timer = headerTimeoutMs ? setTimeout(() => controller.abort(), headerTimeoutMs) : null;
+      let res: Response;
+      try {
+        res = await fetch(current, { ...init, signal: controller.signal, redirect: 'manual' });
+      } catch (err: unknown) {
+        normalizeSSRFError(err);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (!REDIRECT_STATUSES.has(res.status)) return { res, finalUrl: current };
+      const location = res.headers.get('location');
+      if (!location) return { res, finalUrl: current };
+      current = new URL(location, current).href;
     }
-    if (!REDIRECT_STATUSES.has(res.status)) return { res, finalUrl: current };
-    const location = res.headers.get('location');
-    if (!location) return { res, finalUrl: current };
-    current = new URL(location, current).href;
-  }
-  throw new Error('重定向次数过多');
+    throw new Error('重定向次数过多');
+  });
 }
 
 export async function fetchUpstream(url: string, options: FetchOptions = {}): Promise<Response> {
@@ -88,6 +150,8 @@ export async function fetchUpstream(url: string, options: FetchOptions = {}): Pr
 /** 同 fetchUpstream，额外返回重定向后的最终 URL */
 export async function fetchUpstreamWithMeta(url: string, options: FetchOptions = {}): Promise<FetchResult> {
   const { timeoutMs = 8000, retries = 0, safeRedirects = true, allowPrivate = false, ...init } = options;
+  // 与 fetchWithSafeRedirects 同一口径（#980）：连接层放行内网＝直播口径 + 部署开关
+  const connectAllowPrivate = allowPrivate && allowLivePrivate();
   // 外部 signal（调用方的总死线中断）与单次超时合并：任一触发即中断请求
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = init.signal
@@ -97,12 +161,26 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       if (!safeRedirects) {
-        const res = await fetch(url, {
-          ...init,
-          signal,
-          redirect: init.redirect ?? 'follow',
-        });
-        return { res, finalUrl: res.url || url };
+        // 这条快捷路径不经过 fetchWithSafeRedirects 的逐跳预检，原本只靠连接层
+        // Agent 兜底。开启出网代理后 ProxyAgent 由代理建立 TCP 连接并解析域名，
+        // 连接层校验整层失效，必须在这里补一次应用层校验，否则代理模式下
+        // 用户可控 URL 可直连内网（#992 跟进）。
+        const verdict = allowPrivate
+          ? await checkLiveUrlAllowed(url)
+          : await checkUpstreamAllowed(url);
+        if (!verdict.ok) throw new Error(`目标地址被拒绝: ${verdict.reason}`);
+        try {
+          const res = await runWithSSRFProtection({ allowPrivate: connectAllowPrivate }, () =>
+            fetch(url, {
+              ...init,
+              signal,
+              redirect: init.redirect ?? 'follow',
+            })
+          );
+          return { res, finalUrl: res.url || url };
+        } catch (err: unknown) {
+          normalizeSSRFError(err);
+        }
       }
       // 手动逐跳跟随，每一跳重新过 SSRF 校验
       return await fetchWithSafeRedirects(url, { ...init, signal }, { allowPrivate });

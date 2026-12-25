@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { api } from '@/lib/client-api';
 import type { SearchResultItem, VideoDetail } from '@/lib/types';
 import { buildWatchUrl } from '@/lib/utils';
+import { formatRemarks } from '@/lib/remarks';
 import { SmartImage } from './smart-image';
 import { useAppStore, resolveSource } from '@/lib/store';
 import { useToast } from './toast';
@@ -90,43 +91,53 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
   const episodes = detail ? (reversed ? [...detail.episodes].reverse() : detail.episodes) : [];
   const info = detail?.videoInfo;
 
+  const source = resolveSource(store, item.sourceKey, {
+    url: item.sourceUrl, name: item.sourceName, type: item.sourceType,
+  });
+  const watchUrl = (index: number) => {
+    const target = new URL(buildWatchUrl({
+      sourceKey: item.sourceKey,
+      vodId: item.vodId,
+      index,
+      title: item.name,
+      sourceUrl: source?.url,
+      sourceType: source?.type,
+      detail: source?.detail,
+    }), window.location.origin);
+    const year = item.year || info?.year;
+    if (year) target.searchParams.set('year', year);
+    return target;
+  };
+
   const play = (index: number) => {
     if (!detail || !detail.episodes[index]) return;
     addSearchHistory(item.name).catch(() => {});
-    router.push(
-      buildWatchUrl({
-        sourceKey: item.sourceKey,
-        vodId: item.vodId,
-        index,
-        title: item.name,
-        sourceUrl: item.sourceUrl, sourceType: item.sourceType,
-      })
-    );
+    const target = watchUrl(index);
+    router.push(target.pathname + target.search);
   };
 
   const copyLinks = async () => {
     if (!detail) return;
-    const links = item.sourceType ? detail.episodes.map((_, index) => new URL(buildWatchUrl({
-      sourceKey: item.sourceKey, vodId: item.vodId, index, title: item.name,
-      sourceUrl: item.sourceUrl, sourceType: item.sourceType,
-    }), window.location.origin).href) : detail.episodes;
+    const links = source?.type ? detail.episodes.map((_, index) => watchUrl(index).href) : detail.episodes;
     const ok = await copyToClipboard(links.join('\n'));
     if (ok) toast('播放链接已复制', 'success');
     else toast('复制失败，请检查浏览器权限', 'error');
   };
 
+  // 备注与卡片同源，同样归一化，避免同一部剧在两处显示不同文案
+  const remarks = formatRemarks(info?.remarks);
   const metaRows = [
     info?.typeName && ['类型', info.typeName],
     info?.year && ['年份', info.year],
     info?.area && ['地区', info.area],
     info?.director && ['导演', info.director],
     info?.actor && ['主演', info.actor],
-    info?.remarks && ['备注', info.remarks],
+    remarks && ['备注', remarks],
   ].filter(Boolean) as [string, string][];
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-black/80 py-10 px-4 animate-fade-in"
+      className="fixed inset-0 z-[60] flex items-end sm:items-start justify-center sm:overflow-y-auto bg-black/80 sm:py-10 px-0 sm:px-4 animate-fade-in"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -134,12 +145,15 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
       <div
         ref={panelRef}
         tabIndex={-1}
-        className="bg-surface-raised rounded-xl w-full max-w-3xl shadow-2xl animate-slide-up outline-none"
+        // 手机：贴底全宽底部面板（顶部圆角 + 安全区）；平板/桌面：居中弹窗。
+        // 高度用父容器的 92%，不用 dvh：部分 Android 内嵌 WebView 会把 dvh 解析为 0，
+        // max-height 变成 0 后整个弹窗内容不可见（与设置抽屉同一个坑）。
+        className="bg-surface-raised rounded-t-2xl sm:rounded-xl w-full max-w-3xl shadow-2xl animate-slide-up outline-none max-h-[92%] sm:max-h-none flex flex-col"
         role="dialog"
         aria-modal="true"
         aria-label={`${item.name} 详情`}
       >
-        <div className="flex items-start justify-between gap-4 p-5 pb-3 border-b border-line">
+        <div className="flex items-start justify-between gap-4 p-5 pb-3 border-b border-line shrink-0">
           <div className="min-w-0">
             <h2 className="text-lg font-semibold text-content break-words">{item.name}</h2>
             <span className="text-sm text-faint">{item.sourceName}</span>
@@ -155,21 +169,24 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
           </button>
         </div>
 
-        <div className="p-5 pt-4">
+        <div className="p-5 pt-4 pb-[calc(1.25rem_+_env(safe-area-inset-bottom))] sm:pb-5 flex-1 min-h-0 overflow-y-auto overscroll-contain scrollbar-thin">
           {loading && <LoadingState label="正在获取剧集信息..." />}
 
           {!loading && error && <ErrorState message={error || '获取失败'} />}
 
           {!loading && !error && detail && (
             <>
-              <div className="flex flex-col sm:flex-row gap-4 mb-4">
+              <div className="flex gap-4 mb-4">
                 {item?.pic && !posterFailed && (
                   <SmartImage
                     url={item.pic}
                     mode={store.imageProxyMode}
                     customProxy={store.customImageProxy}
                     alt={item.name}
-                    className="w-24 sm:w-32 aspect-[2/3] object-cover rounded-lg bg-chip shrink-0 self-center sm:self-start"
+                    // self-start 不能省：这一行是 flex（默认 align-items: stretch），
+                    // 少了它海报会被信息列的高度拉变形，aspect-[2/3] 让位给拉伸高度，
+                    // 手机与桌面同样中招（原实现的 self-center sm:self-start 就是干这个的）。
+                    className="w-20 sm:w-32 aspect-[2/3] object-cover rounded-lg bg-chip shrink-0 self-start"
                     loading="eager"
                     onExhausted={() => setPosterFailed(true)}
                   />
@@ -213,7 +230,7 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
                       复制链接
                     </button>
                   </div>
-                  <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-7 gap-2 max-h-[40vh] overflow-y-auto scrollbar-thin pr-1">
+                  <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-7 gap-2 max-h-[40vh] overflow-y-auto scrollbar-thin pr-1">
                     {episodes.map((_, i) => {
                       const realIndex = reversed ? detail.episodes.length - 1 - i : i;
                       return (

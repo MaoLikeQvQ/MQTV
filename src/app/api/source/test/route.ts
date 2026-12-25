@@ -4,7 +4,7 @@ import { checkSourceAllowed, searchSpider } from '@/lib/spider-bridge';
 import { isSpiderSource } from '@/lib/spider-source';
 import type { SourceConfig } from '@/lib/types';
 import { fetchUpstream } from '@/lib/fetch-utils';
-import { cmsListUrl, cmsRequestHeaders, parseSearchList } from '@/lib/cms-parser';
+import { cmsListUrl, cmsRequestHeaders, parseCmsJson, parseSearchList } from '@/lib/cms-parser';
 import { probeSearchCapability, type SourceCapabilities } from '@/lib/source-capability';
 import { isCctvSource } from '@/lib/cctv-source';
 import { searchCctv } from '@/lib/cctv-spider';
@@ -50,7 +50,7 @@ export async function POST(req: Request) {
       const readCms = async (wd?: string) => {
         const res = await fetchUpstream(cmsListUrl(url, wd), { timeoutMs: 6000, retries: 0, headers: cmsRequestHeaders() });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
+        const data = parseCmsJson(await res.text());
         if (!data || !Object.prototype.hasOwnProperty.call(data, 'list')) throw new Error('接口未返回资源列表');
         return parseSearchList(data, source);
       };

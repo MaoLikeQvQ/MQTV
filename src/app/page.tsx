@@ -3,6 +3,7 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { DetailModal } from '@/components/detail-modal';
 import { HomeDiscovery } from '@/components/home-discovery';
 import { HomeShell, type HomeChannel } from '@/components/home-shell';
 import { HomeLoading } from '@/components/home-loading';
@@ -12,7 +13,7 @@ import { useAppStore, resolveSource, isInDisabledSubscription, isSourceDisabled 
 import { api } from '@/lib/client-api';
 import { sortSearchResults } from '@/lib/cms-parser';
 import { playbackLinesKey } from '@/lib/playback-lines';
-import type { SourceSearchOutcome } from '@/lib/types';
+import type { SearchResultItem, SourceSearchOutcome } from '@/lib/types';
 import { SearchHistoryDropdown, useSearchHistory } from '@/components/search-history';
 import { buildWatchUrl, cn, validateSourceUrl } from '@/lib/utils';
 import { useToast } from '@/components/toast';
@@ -48,9 +49,9 @@ function HomeContent() {
   const envSources = useAppStore((s) => s.envSources);
   const selectedKeys = useAppStore((s) => s.selectedKeys);
   const yellowFilter = useAppStore((s) => s.yellowFilter);
-  const sourceHealth = useAppStore((s) => s.sourceHealth);
   const subscriptions = useAppStore((s) => s.subscriptions);
   const [input, setInput] = useState(urlQuery);
+  const [detailItem, setDetailItem] = useState<SearchResultItem | null>(null);
   const [channel, setChannel] = useState<HomeChannel>('recommended');
   /** 流式搜索中已结算的源（data 就绪前用于增量渲染） */
   const [streamedOutcomes, setStreamedOutcomes] = useState<SourceSearchOutcome[]>([]);
@@ -59,9 +60,10 @@ function HomeContent() {
   // URL 驱动搜索：?s= 变化时回填输入框
   useEffect(() => {
     setInput(urlQuery);
+    setDetailItem(null);
   }, [urlQuery]);
 
-  const selectedSources = useMemo(() => {
+  const querySources = useMemo(() => {
     // selectedKeys 可能含历史残留的重复 key：按 key 去重，避免同源重复搜索
     const seen = new Set<string>();
     return selectedKeys
@@ -71,17 +73,26 @@ function HomeContent() {
         seen.add(s.key);
         return true;
       })
-      // 自动停用期内的源不参与搜索（到期自动恢复）
-      .filter((s) => !isSourceDisabled({ sourceHealth }, s.key))
       // 所属订阅被整体停用的源同样跳过（无损：各源勾选状态保留，重新启用即恢复）
       .filter((s) => !isInDisabledSubscription({ subscriptions }, s.key));
-  }, [customAPIs, envSources, selectedKeys, sourceHealth, subscriptions]);
+  }, [customAPIs, envSources, selectedKeys, subscriptions]);
+  // 配置变化时使缓存失效，流式搜索中更新的健康度不参与查询键。
+  const querySourceSignature = useMemo(
+    () => querySources.map(({ key, url, type, detail }) => [key, url, type, detail]),
+    [querySources]
+  );
   const searchQuery = useQuery({
-    queryKey: ['search', urlQuery, selectedKeys, yellowFilter],
+    queryKey: ['search', urlQuery, querySourceSignature, yellowFilter],
     // 与 runSearch 的截断规则保持一致：顶栏搜索 / 手动构造长链接不会绕过上限
-    queryFn: ({ signal }) => {
+    queryFn: async ({ signal }) => {
       setStreamedOutcomes([]);
-      return api.search(urlQuery.slice(0, 100), selectedSources, yellowFilter, {
+      // 健康度取「请求发起时」的快照：后续 onSource 改写不会改 queryKey，
+      // 也不会让分母/空状态在搜索半途缩水。
+      const sources = querySources.filter(
+        (s) => !isSourceDisabled({ sourceHealth: useAppStore.getState().sourceHealth }, s.key)
+      );
+      if (sources.length === 0) throw new Error('暂无可用的点播源');
+      const result = await api.search(urlQuery.slice(0, 100), sources, yellowFilter, {
         signal,
         // 逐源结算即更新：结果边搜边渲染，同时滚动健康度
         onSource: (outcome) => {
@@ -90,8 +101,9 @@ function HomeContent() {
           useAppStore.getState().recordSourceHealth([outcome]);
         },
       });
+      return { ...result, sourceCount: sources.length };
     },
-    enabled: Boolean(urlQuery) && selectedSources.length > 0,
+    enabled: Boolean(urlQuery) && querySources.length > 0,
     // 5 分钟内从播放页返回时直接使用缓存，不重新搜索（服务端另有 60s 结果缓存兜底）
     staleTime: 300_000,
   });
@@ -106,7 +118,7 @@ function HomeContent() {
       inputRef.current?.focus();
       return;
     }
-    if (selectedSources.length === 0) {
+    if (querySources.length === 0) {
       toast('暂无可用点播源，请联系管理员在后台配置', 'warning');
       return;
     }
@@ -279,7 +291,7 @@ function HomeContent() {
               </div>
             )}
 
-            {selectedSources.length === 0 ? (
+            {querySources.length === 0 ? (
               <NoSourceGuide hasSources={customAPIs.length > 0 || envSources.length > 0} />
             ) : list.length > 0 ? (
               <>
@@ -288,7 +300,9 @@ function HomeContent() {
                     <AggregatedCard
                       key={group.key}
                       group={group}
+                      sources={querySources}
                       onOpen={() => openPlayback(group)}
+                      onDetail={setDetailItem}
                     />
                   ))}
                 </div>
@@ -307,7 +321,7 @@ function HomeContent() {
               <ResultsSkeleton />
             ) : searchQuery.isError ? (
               <ErrorState message="搜索暂时失败，请重试" onRetry={() => { void searchQuery.refetch(); }} />
-            ) : searchQuery.data?.failures.length === selectedSources.length ? (
+            ) : searchQuery.data && searchQuery.data.failures.length === searchQuery.data.sourceCount ? (
               <ErrorState message="暂时无法获取影片，请稍后重试" onRetry={() => { void searchQuery.refetch(); }} />
             ) : (
               <EmptyState
@@ -330,6 +344,7 @@ function HomeContent() {
           />
         )}
 
+        <DetailModal item={detailItem} onClose={() => setDetailItem(null)} />
     </HomeShell>
   );
 }

@@ -184,7 +184,9 @@ body {
 .cinema-search-field:focus-within { border-color: rgb(var(--c-accent) / .5); box-shadow: 0 0 0 3px rgb(var(--c-accent) / .08); }
 .cinema-search-field .btn-primary { background: transparent; color: rgb(var(--c-muted)); min-width: 56px; }
 .cinema-search-field .btn-primary:hover { color: rgb(var(--c-accent)); background: rgb(var(--c-accent) / .06); }
-.cinema-tools { display: flex; gap: 22px; flex-shrink: 0; }
+.cinema-tools { position: relative; display: flex; gap: 22px; flex-shrink: 0; }
+.cinema-tools .cinema-menu-button { display: none; }
+.cinema-menu { display: contents; }
 .cinema-tools button { display: flex; flex-direction: column; align-items: center; gap: 5px; color: rgb(var(--c-muted)); font-size: 10px; transition: color 150ms; min-width: 30px; }
 .cinema-tools svg { width: 20px; height: 20px; }
 .cinema-tools button:hover { color: rgb(var(--c-accent)); }
@@ -282,9 +284,13 @@ body {
   .cinema-search-field input { font-size: 12px; }
   .cinema-search-field .btn-primary { padding: 0 10px; min-width: 32px; font-size: 0; gap: 0; }
   .cinema-search-field .btn-primary svg { width: 17px; height: 17px; }
-  .cinema-tools { gap: 12px; }
-  .cinema-tools span, .cinema-tools button:nth-child(2) { display: none; }
-  .cinema-tools button { min-width: 22px; }
+  .cinema-tools { gap: 4px; }
+  .cinema-tools > button { min-width: 34px; height: 40px; justify-content: center; }
+  .cinema-tools > button span { display: none; }
+  .cinema-tools .cinema-menu-button { display: flex; }
+  .cinema-menu { display: none; }
+  .cinema-menu[data-open="true"] { display: grid; position: absolute; right: 0; top: 100%; min-width: 132px; padding: 6px; border: 1px solid rgb(var(--c-line)); background: rgb(var(--c-surface)); border-radius: 12px; box-shadow: 0 8px 28px rgb(0 0 0 / .15); }
+  .cinema-menu button { flex-direction: row; gap: 12px; font-size: 14px; padding: 11px 14px; }
   .cinema-tools svg { width: 18px; }
   .cinema-main { padding: 76px 16px 32px; }
   .cinema-section-heading { margin-bottom: 20px; }
@@ -420,3 +426,21 @@ body {
 .player-shell:has(.player-brand-poster) .art-loading { visibility: hidden; }
 .player-brand-poster > .cinema-skeleton { background: #33383e; }
 .player-brand-poster > .cinema-skeleton::after { background: linear-gradient(100deg, transparent 10%, rgb(var(--c-accent) / .8) 50%, transparent 90%); }
+
+
+/* 触屏输入时避免 iOS 自动放大页面，窄屏播放器为全屏控件留出空间。 */
+@media (max-width: 640px) and (pointer: coarse) {
+  input, select, textarea { font-size: 16px !important; }
+  .btn-sm { min-height: 36px; }
+  .chip { min-height: 28px; }
+}
+@media (max-width: 640px) {
+  .art-control-prev-episode, .art-control-next-episode, .art-control-volume,
+  .art-control-screenshot, .art-control-pip { display: none !important; }
+  .art-control-time { font-size: 11px; padding: 0 2px; }
+  .art-control-playAndPause, .art-control-setting,
+  .art-control-fullscreenWeb, .art-control-fullscreen {
+    width: 40px !important;
+    min-width: 40px !important;
+  }
+}

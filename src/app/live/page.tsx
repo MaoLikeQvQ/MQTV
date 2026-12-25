@@ -18,6 +18,7 @@ const LivePlayer = dynamic(() => import('@/components/live-player').then((m) => 
     </div>
   ),
 });
+import { DevicePreferencesButton } from '@/components/device-preferences';
 import { LiveChannelList, type LiveChannelItem } from '@/components/live-channel-list';
 import { LiveEpgPanel } from '@/components/live-epg-panel';
 import { Spinner } from '@/components/states';
@@ -50,6 +51,7 @@ function LiveContent() {
   const liveSubscriptions = useAppStore((s) => s.liveSubscriptions);
   const liveFavorites = useAppStore((s) => s.liveFavorites);
   const imageProxyMode = useAppStore((s) => s.imageProxyMode);
+  const volumeBoost = useAppStore((s) => s.volumeBoost);
   const customImageProxy = useAppStore((s) => s.customImageProxy);
   const { verified, site } = useAuth();
   const { appearance, toggleAppearance } = useCinemaAppearance();
@@ -219,7 +221,7 @@ function LiveContent() {
         if (target.isContentEditable) return;
         const tag = target.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-        if (target.closest('[data-channel-list]')) return;
+        if (target.closest('[data-channel-list], [role="dialog"]')) return;
       }
       e.preventDefault();
       if (e.key === 'Backspace') backToPrevChannel();
@@ -294,6 +296,7 @@ function LiveContent() {
           </Link>
           <nav className="live-navigation" aria-label="主导航"><Link href="/">发现</Link><Link href="/live" aria-current="page"><span className="live-status-dot" />直播</Link></nav>
           <div className="live-top-tools">
+            <DevicePreferencesButton />
             <button onClick={toggleAppearance} aria-label={`切换为${appearance === 'dark' ? '浅色' : '深色'}主题`} title="切换主题"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m10 10 1.4 1.4M5.6 18.4 7 17m10-10 1.4-1.4" /><circle cx="12" cy="12" r="4" /></svg></button>
           </div>
         </div>
@@ -310,6 +313,7 @@ function LiveContent() {
                   title={currentChannel?.name || '直播'}
                   onPrevChannel={goPrevChannel}
                   onNextChannel={goNextChannel}
+                  volumeBoost={volumeBoost}
                   onPlaybackStateChange={setPlaybackState}
                   onTryAlternative={alternateChannels.length > 0 ? () => void tryAlternative() : undefined}
                   switchingLine={switchingLine}
@@ -349,7 +353,9 @@ function LiveContent() {
                     <span className="live-status-dot shrink-0" />
                     <h2 className="text-sm font-semibold text-content truncate">{currentChannel.name}</h2>
                     {currentChannel.group && (
-                      <span className="tag bg-chip text-faint shrink-0">{currentChannel.group}</span>
+                      <span className="tag bg-chip text-faint shrink-0 hidden sm:inline-flex">
+                        {currentChannel.group}
+                      </span>
                     )}
                   </div>
                   <p className="text-xs text-faint truncate mt-0.5">{playbackState === 'playing' ? '正在直播' : playbackState === 'error' ? '播放失败' : '正在连接'}{currentChannel.group ? ` · ${currentChannel.group}` : ''}</p>

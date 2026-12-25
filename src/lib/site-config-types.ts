@@ -19,6 +19,10 @@ export interface ManagedSubscription {
   name: string;
   url: string;
   enabled: boolean;
+  /** 普通订阅未设置周期时仅由管理员手动同步。 */
+  refreshDays?: number;
+  failedAt?: number;
+  failStreak?: number;
   sources?: (SourceConfig & { enabled?: boolean })[];
   liveSources?: (LiveSourceConfig & { enabled?: boolean })[];
   syncedAt?: number;

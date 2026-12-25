@@ -35,3 +35,11 @@ it('晚到的年份补全与重复条目不会创建重复卡片或改变已有�
   expect(after[0].year).toBe('1988');
   expect(after[0].items.map((i) => i.sourceKey)).toEqual(['a', 'c']);
 });
+
+it('流式晚到的来源能补全总集数，同时保留每条线路原始备注', () => {
+  const first = { ...item('测试剧', 'a'), remarks: '完结' };
+  const second = { ...item('测试剧', 'b'), remarks: '共34集' };
+  const [group] = aggregateResults([first, second]);
+  expect(group.remarks).toBe('全34集');
+  expect(group.items.map((i) => i.remarks)).toEqual(['完结', '共34集']);
+});

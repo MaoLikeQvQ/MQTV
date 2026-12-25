@@ -1,7 +1,8 @@
 'use client';
 
 import { useEffect, useState, type ReactNode } from 'react';
-import type { SiteConfig } from '@/lib/site-config-types';
+import type { ManagedSubscription, SiteConfig } from '@/lib/site-config-types';
+import { MAX_SYNC_FAILURES, nextSubscriptionRefresh } from '@/lib/managed-subscription';
 import type { LivePlaylistResponse } from '@/lib/types';
 import type { SourceCatalog } from '@/lib/source-catalog-types';
 import type { SourceCapabilities } from '@/lib/source-capability';
@@ -62,14 +63,16 @@ export function AdminSourceEditor({ kind, config, onChange, request, onSync, rep
     const item = kind === 'subscriptions' ? { name: '', url: '', enabled: true } : { key: `admin_${crypto.randomUUID()}`, name: '', url: '', enabled: true };
     onChange({ ...config, [kind]: [...list, item] });
   }
-  function change(index: number, field: string, value: string | boolean) {
+  function change(index: number, field: string, value: string | boolean | number | undefined) {
     if (kind !== 'subscriptions' && field === 'enabled' && typeof value === 'boolean') {
       onChange(setSourceEnabled(config, kind, list[index].url, value));
       return;
     }
     onChange({ ...config, [kind]: list.map((s, i) => i === index ? { ...s, [field]: field === 'type' && value === '' ? undefined : value,
       // 更改订阅地址时清除旧地址快照，避免新地址误下发原来的源。
-      ...(kind === 'subscriptions' && field === 'url' && value !== s.url ? { sources: undefined, liveSources: undefined, syncedAt: undefined } : {}),
+      ...(kind === 'subscriptions' && field === 'url' && value !== s.url ? {
+        sources: undefined, liveSources: undefined, syncedAt: undefined, failedAt: undefined, failStreak: undefined,
+      } : {}),
     } : s) });
   }
   function changeVisible(enabled: boolean) {
@@ -134,7 +137,7 @@ export function AdminSourceEditor({ kind, config, onChange, request, onSync, rep
       <div><span className="text-2xl font-semibold tabular-nums">{totalCount}</span><span className="text-sm text-muted ml-2">个{title}</span><span className="text-xs text-muted ml-4">{enabledCount} 个启用</span></div>
       <button className="btn-primary min-h-11" onClick={add}><Icon name="plus" className="w-4 h-4" />添加{title}</button>
     </div>
-    {kind === 'subscriptions' && <p className="text-sm text-muted leading-6">同步后生成源列表快照，保存配置后下发到全站。关闭或删除订阅会同时停用其数据源。重新同步会替换旧快照。</p>}
+    {kind === 'subscriptions' && <p className="text-sm text-muted leading-6">支持 LibreTV、TVBox 和接口目录。保存配置后，服务器按设置的周期更新启用的订阅。未设置周期时仅手动同步。</p>}
     <div className="flex flex-wrap gap-2 items-center">
       <input className="input flex-1 min-w-[160px]" aria-label={`搜索${title}`} value={query} onChange={(e) => setQuery(e.target.value)} placeholder={`搜索${title}名称或地址…`} />
       <select className="input" aria-label="启用状态筛选" value={filter} onChange={(e) => setFilter(e.target.value)}><option value="all">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option></select>
@@ -150,6 +153,7 @@ export function AdminSourceEditor({ kind, config, onChange, request, onSync, rep
         </div>
         {kind === 'subscriptions' && 'syncedAt' in item && item.syncedAt && <div className="px-5 pb-3 text-xs text-muted">{item.sources?.length || 0} 个点播源 · {item.liveSources?.length || 0} 个直播源 · 同步于 {new Date(item.syncedAt).toLocaleString('zh-CN')}</div>}
         {kind === 'subscriptions' && (!('syncedAt' in item) || !item.syncedAt) && <p className="text-xs text-warning px-5 pb-3">尚未同步，暂不向访客下发数据源。</p>}
+        {kind === 'subscriptions' && <SubscriptionSchedule sub={config.subscriptions[index]} onChange={(days) => change(index, 'refreshDays', days)} />}
         <details open={!item.name || !item.url} className="border-t border-line group">
           <summary className="px-5 py-3 text-xs text-muted cursor-pointer select-none hover:bg-hover">编辑配置</summary>
           <div className="border-t border-line p-5 space-y-4 bg-surface/50">
@@ -179,6 +183,29 @@ export function AdminSourceEditor({ kind, config, onChange, request, onSync, rep
     </section>}
     {kind !== 'subscriptions' && <p className="text-xs text-muted leading-5">检测验证接口可达性或列表解析，不代表视频已通过实际播放验证。订阅中的源在「配置订阅」里统一管理。</p>}
   </section>;
+}
+
+function SubscriptionSchedule({ sub, onChange }: { sub: ManagedSubscription; onChange: (days?: number) => void }) {
+  if (sub.sources?.some((s) => s.key.startsWith('catalog_'))) {
+    return <p className="px-5 pb-4 text-xs text-muted">跟随资源目录每四天自动更新</p>;
+  }
+  const next = nextSubscriptionRefresh(sub);
+  const paused = (sub.failStreak ?? 0) >= MAX_SYNC_FAILURES;
+  return <div className="px-5 pb-4 flex items-center gap-3 flex-wrap text-xs text-muted">
+    <label className="flex items-center gap-2">
+      自动刷新
+      <input type="number" className="input w-24" min={1} max={365} step={1}
+        aria-label={`${sub.name || '订阅'}刷新周期（天）`} placeholder="手动" value={sub.refreshDays ?? ''}
+        onChange={(event) => onChange(event.target.value === '' ? undefined : Number(event.target.value))} />
+      天
+    </label>
+    {sub.refreshDays !== undefined && (sub.refreshDays < 1 || sub.refreshDays > 365 || !Number.isInteger(sub.refreshDays))
+      ? <span className="text-warning">请填写 1 到 365 的整数，留空为手动同步</span>
+      : next !== undefined && <span>{next > Date.now() ? `下次刷新 ${new Date(next).toLocaleString('zh-CN')}` : '待服务器刷新'}</span>}
+    {sub.refreshDays && sub.failStreak ? <span className="text-warning">
+      连续失败 {sub.failStreak} 次，{paused ? '已暂停自动刷新，手动同步成功后恢复' : '已保留原快照'}
+    </span> : null}
+  </div>;
 }
 
 function SubscriptionSnapshot({ config, index, onChange }: { config: SiteConfig; index: number; onChange: (value: SiteConfig) => void }) {

@@ -38,12 +38,13 @@ export async function readSiteConfig(): Promise<SiteConfig> {
   }
 }
 
-let writeQueue: Promise<unknown> = Promise.resolve();
+// Next.js 会为定时任务和路由分别打包模块，两处写入仍需共用同一进程队列。
+const queue = globalThis as typeof globalThis & { mqtvConfigWrite?: Promise<unknown> };
 
 /** 单实例内串行写入 + 修订号检查 + 同目录原子替换，防止并发覆盖与半文件。 */
 export function saveSiteConfig(value: unknown): Promise<SiteConfig> {
   const config = parseSiteConfig(value);
-  const task = writeQueue.then(async () => {
+  const task = (queue.mqtvConfigWrite ?? Promise.resolve()).then(async () => {
     const current = await readSiteConfig();
     if (config.revision !== current.revision) throw new ConfigError('配置已被其他页面更新，请重新加载后再保存', 409);
     const saved = { ...config, revision: current.revision + 1 };
@@ -58,6 +59,6 @@ export function saveSiteConfig(value: unknown): Promise<SiteConfig> {
     } finally { await rm(temporary, { force: true }); }
     return saved;
   });
-  writeQueue = task.catch(() => {});
+  queue.mqtvConfigWrite = task.catch(() => {});
   return task;
 }

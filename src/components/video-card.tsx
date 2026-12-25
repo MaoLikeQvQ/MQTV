@@ -1,10 +1,15 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import type { SearchResultItem } from '@/lib/types';
+import type { SearchResultItem, SourceConfig } from '@/lib/types';
 import { useAppStore } from '@/lib/store';
+import { qualityKey } from '@/lib/quality';
+import { compactRemarks, formatRemarks, inferGroupRemarks } from '@/lib/remarks';
 import { cn } from '@/lib/utils';
 import { SmartImage } from './smart-image';
+import { QualityBadge } from './quality-badge';
+import { useQualityProbe } from './use-quality-probe';
+import { useInView } from './use-in-view';
 
 // —— 跨源同名聚合 ——
 
@@ -25,7 +30,6 @@ function buildGroup(name: string, year: string | undefined, items: SearchResultI
     year,
     typeName: items.find((i) => i.typeName)?.typeName,
     pic: items.find((i) => i.pic)?.pic,
-    remarks: items.find((i) => i.remarks)?.remarks,
     items,
   };
 }
@@ -50,7 +54,6 @@ export function aggregateResults(list: SearchResultItem[]): AggregatedGroup[] {
       group.year ||= year;
       group.typeName ||= item.typeName;
       group.pic ||= item.pic;
-      group.remarks ||= item.remarks;
     } else {
       const next = buildGroup(name, year, [item]);
       versions.push(next);
@@ -58,16 +61,23 @@ export function aggregateResults(list: SearchResultItem[]): AggregatedGroup[] {
       groups.push(next);
     }
   }
+  // 流式加入的来源可能补齐总集数，全部归组后再统一备注。
+  for (const group of groups) group.remarks = inferGroupRemarks(group.items.map((i) => i.remarks));
   return groups;
 }
 
-/** 聚合影片只展示一张卡片，点击直接进入播放详情页，线路在播放页展示。 */
+/** 点击卡片直接选线播放；另可展开线路按画质比较，选择具体来源查看详情。 */
 export function AggregatedCard({
   group,
   onOpen,
+  onDetail,
+  sources,
 }: {
   group: AggregatedGroup;
-  onOpen: (item: SearchResultItem) => void;
+  onOpen: () => void;
+  onDetail: (item: SearchResultItem) => void;
+  /** 完整源配置：探测画质需要 source.url / source.detail，搜索结果里只带 sourceUrl */
+  sources?: SourceConfig[];
 }) {
   const imageProxyMode = useAppStore((s) => s.imageProxyMode);
   const customImageProxy = useAppStore((s) => s.customImageProxy);
@@ -76,22 +86,43 @@ export function AggregatedCard({
 
   const adult = useMemo(() => group.items.some((i) => i.isAdult), [group.items]);
 
-  const activate = () => onOpen(group.items[0]);
+  const [expanded, setExpanded] = useState(false);
+  const multi = group.items.length > 1;
+  const { qualities, probing, progress, prime, probe, probeQueued, retry } = useQualityProbe(sources);
+  const { ref: inViewRef, inView } = useInView<HTMLDivElement>(!multi);
+  useEffect(() => {
+    prime(group.items);
+    if (multi && expanded) probe(group.items);
+    if (!multi && inView) probeQueued(group.items);
+  }, [group.items, multi, expanded, inView, prime, probe, probeQueued]);
+
+  const singleItem = multi ? undefined : group.items[0];
+  const singleKey = singleItem ? qualityKey(singleItem.sourceKey, singleItem.vodId) : undefined;
+
+  // 展开面板按画质降序（同级保持原有源顺序）：探到一个更好的就往上走，
+  // 用户不必自己横向比较三行灰字。没探到 / 未探到的排在最后。
+  const heightOf = (item: SearchResultItem) => qualities[qualityKey(item.sourceKey, item.vodId)]?.height ?? 0;
+  const sortedItems = useMemo(() => {
+    const height = (item: SearchResultItem) => qualities[qualityKey(item.sourceKey, item.vodId)]?.height ?? 0;
+    return group.items
+      .map((item, index) => ({ item, index }))
+      .sort((a, b) => height(b.item) - height(a.item) || a.index - b.index)
+      .map((entry) => entry.item);
+  }, [group.items, qualities]);
+  const bestHeight = sortedItems.reduce((max, item) => Math.max(max, heightOf(item)), 0);
+  // 并列最高时只强调排在第一的那一行：三个源里框两个等于没有推荐
+  const firstBest = sortedItems.find((item) => bestHeight > 0 && heightOf(item) === bestHeight);
+  const bestKey = firstBest ? qualityKey(firstBest.sourceKey, firstBest.vodId) : undefined;
+  // 各源集数一致时（常见：同剧多源同步更新）只在表头说一次，逐行不再重复
+  const remarksList = sortedItems.map((item) => compactRemarks(item.remarks));
+  const sharedRemarks =
+    remarksList.length > 0 && remarksList.every((label) => label && label === remarksList[0])
+      ? remarksList[0]
+      : undefined;
 
   return (
-    <div className="card h-full hover:scale-[1.02] hover:shadow-md">
-      <div
-        className="flex h-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60"
-        role="button"
-        tabIndex={0}
-        onClick={activate}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            activate();
-          }
-        }}
-      >
+    <div ref={inViewRef} className="card hover:scale-[1.02] hover:shadow-md">
+      <div className="relative flex">
         {showImg ? (
           <div className="relative flex-shrink-0 w-[105px] sm:w-[120px] aspect-[2/3] bg-chip">
             <SmartImage
@@ -121,14 +152,74 @@ export function AggregatedCard({
               {group.typeName && <span className="tag bg-accent/15 text-accent">{group.typeName}</span>}
               {group.year && <span className="tag bg-purple-500/15 text-purple-600 dark:text-purple-300">{group.year}</span>}
               {adult && <span className="tag bg-pink-500/15 text-pink-600 dark:text-pink-400">(18+)</span>}
+              {multi && progress.best && (
+                <span className="tag bg-accent/15 text-accent">最高 {progress.best}</span>
+              )}
+              {singleKey && (
+                <QualityBadge
+                  className="relative z-10"
+                  entry={qualities[singleKey]}
+                  loading={probing[singleKey]}
+                  onRetry={singleItem ? () => retry([singleItem]) : undefined}
+                />
+              )}
             </div>
             <p className="text-xs text-muted line-clamp-2 mb-2">{group.remarks || '暂无介绍'}</p>
           </div>
-          <div className="mt-auto pt-1.5 border-t border-line text-xs text-accent">
-            立即播放 ↗
+          <div className="mt-auto pt-1.5 border-t border-line text-xs flex flex-wrap justify-between gap-2">
+            <button
+              className="text-accent after:absolute after:inset-0"
+              onClick={onOpen}
+              aria-label={`立即播放 ${group.name}`}
+            >立即播放 ↗</button>
+            <button
+              className="relative z-10 text-muted hover:text-accent"
+              aria-expanded={multi ? expanded : undefined}
+              onClick={() => multi ? setExpanded((value) => !value) : onDetail(group.items[0])}
+            >
+              {multi ? expanded ? '收起线路' : `${group.items.length} 条线路` : '查看详情'}
+            </button>
           </div>
         </div>
       </div>
+      {multi && expanded && (
+        <div className="border-t border-line p-2.5">
+          <div className="flex justify-between gap-2 mb-2 text-xs text-faint">
+            <span>选择线路查看详情{sharedRemarks && ` · ${sharedRemarks}`}</span>
+            {progress.total > 0 && (
+              <span role="status" className="tabular-nums">
+                {progress.done < progress.total
+                  ? `探测中 ${progress.done}/${progress.total}`
+                  : `${progress.known}/${progress.total} 已知画质`}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-col gap-1.5 max-h-60 overflow-y-auto scrollbar-thin">
+            {sortedItems.map((item) => {
+              const key = qualityKey(item.sourceKey, item.vodId);
+              return (
+                <div key={key} className={cn(
+                  'relative flex items-center gap-2 rounded-lg border px-2.5 py-2 text-xs hover:bg-accent/10',
+                  key === bestKey ? 'border-accent/50' : 'border-line'
+                )}>
+                  <button
+                    className="flex-1 text-left truncate after:absolute after:inset-0"
+                    onClick={() => onDetail(item)}
+                    title={item.remarks}
+                  >{item.sourceName}</button>
+                  <QualityBadge
+                    entry={qualities[key]}
+                    loading={probing[key]}
+                    onRetry={() => retry([item])}
+                    className="relative z-10 tabular-nums"
+                  />
+                  {!sharedRemarks && <span className="text-faint tabular-nums">{compactRemarks(item.remarks)}</span>}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -184,7 +275,7 @@ export function VideoCard({ item, onClick }: { item: SearchResultItem; onClick: 
               {item.typeName && <span className="tag bg-accent/15 text-accent">{item.typeName}</span>}
               {item.year && <span className="tag bg-purple-500/15 text-purple-600 dark:text-purple-300">{item.year}</span>}
             </div>
-            <p className="text-xs text-muted line-clamp-2 mb-2">{item.remarks || '暂无介绍'}</p>
+            <p className="text-xs text-muted line-clamp-2 mb-2">{formatRemarks(item.remarks) || '暂无介绍'}</p>
           </div>
           <div className="flex items-center justify-between mt-auto pt-1.5 border-t border-line">
             <span className="tag bg-chip text-muted truncate max-w-[80%]">{item.sourceName}</span>

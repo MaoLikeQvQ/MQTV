@@ -13,6 +13,7 @@ import type { VisitorStats as VisitorStatsData } from '@/lib/visitor-types';
 import type { SiteConfig, SiteSettings } from '@/lib/site-config-types';
 import type { SourceListPayload } from '@/lib/types';
 import { describeParseStats } from '@/lib/tvbox-parser';
+import { subscriptionSnapshot } from '@/lib/managed-subscription';
 
 type Tab = 'site' | 'content' | 'sources' | 'liveSources' | 'subscriptions' | 'catalog' | 'data' | 'visitors';
 const tabs: { id: Tab; name: string; icon: IconName; hint: string }[] = [
@@ -115,12 +116,9 @@ export function AdminConsole() {
       setConfig((current) => {
         if (!current) return current;
         const old = current.subscriptions.find((s) => s.url === url);
-        const snapshot = {
-          name: old?.name || name || payload.name || '配置订阅', url, enabled: old?.enabled ?? true,
-          sources: payload.sources.map((s) => ({ ...s, key: 'key' in s && typeof s.key === 'string' && s.key.startsWith('catalog_') ? s.key : old?.sources?.find((v) => v.url === s.url)?.key || `sub_${crypto.randomUUID()}`, enabled: old?.sources?.find((v) => v.url === s.url)?.enabled ?? true })),
-          liveSources: payload.liveSources.map((s) => ({ ...s, key: 'key' in s && typeof s.key === 'string' && s.key.startsWith('catalog_') ? s.key : old?.liveSources?.find((v) => v.url === s.url)?.key || `sub_${crypto.randomUUID()}`, enabled: old?.liveSources?.find((v) => v.url === s.url)?.enabled ?? true })),
-          syncedAt: Date.now(),
-        };
+        const snapshot = subscriptionSnapshot({
+          ...old, name: old?.name || name || payload.name || '配置订阅', url, enabled: old?.enabled ?? true,
+        }, payload);
         return { ...current, subscriptions: old ? current.subscriptions.map((s) => s.url === url ? snapshot : s) : [...current.subscriptions, snapshot] };
       });
       const skipped = payload.stats ? describeParseStats(payload.stats) : '';

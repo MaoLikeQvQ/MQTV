@@ -46,3 +46,22 @@ it('全部来源失败或剧集为空时显示可理解的错误', async () => {
   vi.spyOn(api, 'detail').mockRejectedValue(new Error('HTTP 502'));
   await expect(firstAvailableDetail(candidates, new AbortController().signal)).rejects.toThrow('暂时无法获取可用剧集');
 });
+
+it('画质流跳过心跳，超过 50 条线路顺序分批并回传全部结果', async () => {
+  const items = Array.from({ length: 53 }, (_, index) => ({
+    id: String(index), source: candidates[0].source,
+  }));
+  const batches: number[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+    const batch = JSON.parse(String(init?.body)).items as typeof items;
+    batches.push(batch.length);
+    return new Response([
+      JSON.stringify({ ping: true }),
+      ...batch.map(({ source, id }) => JSON.stringify({ sourceKey: source.key, vodId: id, height: 1080 })),
+    ].join('\n'));
+  });
+  const received: string[] = [];
+  await api.qualityProbeStream(items, (result) => received.push(result.vodId));
+  expect(batches).toEqual([50, 3]);
+  expect(received).toEqual(items.map(({ id }) => id));
+});

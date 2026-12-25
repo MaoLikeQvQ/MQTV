@@ -49,6 +49,8 @@ export async function refreshCatalogSubscription(subscriptions: ManagedSubscript
       const old = s[kind]?.find((previous) => previous.key === item.key || previous.url === item.url);
       return { ...item, enabled: old?.enabled ?? item.enabled };
     });
-    return { ...s, syncedAt: current.syncedAt, sources: merge('sources'), liveSources: merge('liveSources') };
+    // 统一资源目录由独立时钟刷新，不能把目录网页当作普通订阅拉取。
+    return { ...s, refreshDays: undefined, failedAt: undefined, failStreak: undefined,
+      syncedAt: current.syncedAt, sources: merge('sources'), liveSources: merge('liveSources') };
   });
 }

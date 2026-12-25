@@ -5,7 +5,12 @@ import type { SearchResultItem, VideoDetail, SourceType } from './types';
  * 与旧版 js/api.js 逻辑对齐，迁移为纯函数以便单元测试。
  */
 
-const M3U8_PATTERN = /\$https?:\/\/[^"'\s]+?\.m3u8/g;
+// 查询串/片段只接受 RFC 3986 合法字符：避免把后续 HTML 标签（</p>）、中文标点（，。）
+// 或下一条 $https:// 链接吞进同一个地址。$ 在查询串里合法（签名 token 可能用到），
+// 仅当它紧跟 http(s):// 时才视为下一条链接的起始。' 与外层一致地排除。
+const M3U8_QUERY_CHAR = String.raw`(?:[A-Za-z0-9\-._~!&*+,;=:@/?%#\[\]()]|\$(?!https?:\/\/))`;
+const M3U8_QUERY = String.raw`(?:[?#]${M3U8_QUERY_CHAR}+)?`;
+const M3U8_PATTERN = new RegExp(String.raw`\$https?:\/\/[^"'\s]+?\.m3u8${M3U8_QUERY}`, 'g');
 
 const UA_HEADERS = {
   'User-Agent':
@@ -13,8 +18,25 @@ const UA_HEADERS = {
   Accept: 'application/json',
 };
 
+/** 详情接口与画质探测共用同一套影片标识规则。 */
+export function isValidVodId(id: unknown): id is string {
+  return typeof id === 'string' && id.length <= 12000 && /^[\w-]+$/.test(id);
+}
+
 export function cmsRequestHeaders(): Record<string, string> {
   return { ...UA_HEADERS };
+}
+
+/**
+ * 解析 CMS JSON 文本，保住大整数 ID。
+ *
+ * 有的源 vod_id 是 18 位（如 629547627293179909），超出 Number 安全整数范围，
+ * JSON.parse 会把它舍成 629547627293179900，detail 拿错 id 就查不到。
+ * 这里先把「键: 16 位以上整数」的值改成带引号的字符串，再 JSON.parse。
+ */
+export function parseCmsJson(text: string): unknown {
+  const safe = text.replace(/("(?:[^"\\]|\\.)*")\s*:\s*(-?\d{16,})(?=\s*[,}\]])/g, '$1:"$2"');
+  return JSON.parse(safe);
 }
 
 /** 保留源地址的鉴权等参数，覆盖操作参数，避免重复问号或重复 ac/wd。 */
@@ -26,6 +48,17 @@ export function cmsListUrl(base: string, wd?: string, page = 1): string {
   url.searchParams.delete('t');
   if (wd === undefined) url.searchParams.delete('wd');
   else url.searchParams.set('wd', wd);
+  return url.href;
+}
+
+/** 与搜索共用源地址上的鉴权参数，详情请求只指定影片 ID。 */
+export function cmsDetailUrl(base: string, id: string): string {
+  const url = new URL(base);
+  url.searchParams.set('ac', 'videolist');
+  url.searchParams.set('ids', id);
+  url.searchParams.delete('wd');
+  url.searchParams.delete('pg');
+  url.searchParams.delete('t');
   return url.href;
 }
 
@@ -72,8 +105,8 @@ export function extractEpisodesFromPlayUrl(playUrl: string): string[] {
       group
         .split('#')
         .map((ep) => {
-          const parts = ep.split('$');
-          return parts.length > 1 ? parts[1] : '';
+          const separator = ep.indexOf('$');
+          return separator < 0 ? '' : ep.slice(separator + 1);
         })
         .filter((url) => url.startsWith('http://') || url.startsWith('https://'))
     )
@@ -86,7 +119,8 @@ export function extractEpisodesFromPlayUrl(playUrl: string): string[] {
 export function extractM3u8FromText(text: string): string[] {
   if (!text) return [];
   const matches = text.match(M3U8_PATTERN) || [];
-  return matches.map((link) => link.replace(/^\$/, ''));
+  // 去掉前缀 $ 和「#第2集」这类分隔符留下的空 # / ?
+  return matches.map((link) => link.replace(/^\$/, '').replace(/[?#]+$/, ''));
 }
 
 /** 详情 JSON 响应 → 统一详情 */
@@ -136,7 +170,7 @@ export function parseDetailPageHtml(
   source: { key: string; name: string; url: string }
 ): VideoDetail {
   // 先尝试通用模式，再尝试非凡影视的日期哈希特征路径
-  let matches = html.match(/\$(https?:\/\/[^"'\s]+?\.m3u8)/g) || [];
+  let matches = html.match(new RegExp(String.raw`\$(https?:\/\/[^"'\s]+?\.m3u8${M3U8_QUERY})`, 'g')) || [];
   if (matches.length === 0) {
     matches = html.match(/\$(https?:\/\/[^"'\s]+?\/\d{8}\/\d+_[a-f0-9]+\/index\.m3u8)/g) || [];
   }
@@ -145,7 +179,8 @@ export function parseDetailPageHtml(
     let u = link.substring(1);
     const parenIndex = u.indexOf('(');
     if (parenIndex > 0) u = u.substring(0, parenIndex);
-    return u;
+    // 「#第2集」这类分隔符可能只留下一个空 # / ?
+    return u.replace(/[?#]+$/, '');
   });
 
   const titleMatch = html.match(/<h1[^>]*>([^<]+)<\/h1>/);
@@ -189,35 +224,112 @@ export function normalizeTitle(s: string): string {
 }
 
 /**
- * 相关性判断：结果标题是否真的命中了搜索词。
- * 部分采集站会做分词/OR 模糊搜索（搜「摔跤吧！爸爸」返回一堆「爸爸XXX」），
- * 逐条校验后只保留真正相关的结果。
+ * 仅将独立数字或明确的「第 N 季」后缀作为季数别名。
  *
- * 规则：归一化后的标题包含归一化后的完整关键词；
- * 多词查询（空格分隔）时放宽为「每个词都命中」即可（如「钢铁侠 2008」）。
+ * `bareNeedsSpace` 区分两侧：
+ * - 查询侧传 false：用户习惯直接输入「庆余年2」，数字前没有空格也得认成季数
+ * - 标题侧保持 true：必须有空格，避免把片名自带的数字（「电影2」）误判成第二季
  */
-export function isRelevant(name: string, wd: string): boolean {
-  const nName = normalizeTitle(name);
-  const nWd = normalizeTitle(wd);
-  if (!nWd) return true; // 空关键词不参与过滤
-  if (!nName) return false;
-  if (nName.includes(nWd)) return true;
-  const tokens = wd.trim().split(/\s+/);
-  if (tokens.length > 1) {
-    return tokens.every((t) => {
-      const n = normalizeTitle(t);
-      return n && nName.includes(n);
-    });
+function parseSeasonSuffix(
+  title: string,
+  allowAnnotations = false,
+  bareNeedsSpace = true
+): { base: string; season: number; explicit: boolean } | undefined {
+  // 标题侧允许「第二季」后跟任意附注：粤语、预告片、【影视解说】、无分隔符的「第二季粤语」都算
+  const explicitPattern = allowAnnotations
+    ? /^(.*?)\s*第\s*([1-9]\d?|[一二两三四五六七八九十]{1,3})\s*季.*$/u
+    : /^(.*?)\s*第\s*([1-9]\d?|[一二两三四五六七八九十]{1,3})\s*季$/u;
+  const explicit = title.trim().match(explicitPattern);
+  const bare = title.trim().match(bareNeedsSpace ? /^(.*?)\s+([1-9]\d?)$/u : /^(.*?)\s*([1-9]\d?)$/u);
+  const match = explicit ?? bare;
+  if (!match || !normalizeTitle(match[1])) return undefined;
+  const value = match[2];
+  const digits = '零一二三四五六七八九';
+  let season = Number(value);
+  if (!Number.isFinite(season)) {
+    const chinese = value.replace('两', '二');
+    if (/^[一二三四五六七八九]$/u.test(chinese)) {
+      season = digits.indexOf(chinese);
+    } else if (/^[一二三四五六七八九]?十[一二三四五六七八九]?$/u.test(chinese)) {
+      const [tens, units] = chinese.split('十');
+      season = (tens ? digits.indexOf(tens) : 1) * 10 + (units ? digits.indexOf(units) : 0);
+    }
+  }
+  if (!Number.isFinite(season)) return undefined;
+  return { base: match[1], season, explicit: Boolean(explicit) };
+}
+
+/** 数字必须完整命中，避免第 2 季误匹配 12 或 20。 */
+function includesKeyword(title: string, keyword: string): boolean {
+  if (!title || !keyword) return false;
+  let index = title.indexOf(keyword);
+  while (index >= 0) {
+    const before = title[index - 1] ?? '';
+    const after = title[index + keyword.length] ?? '';
+    if ((!/^\d/u.test(keyword) || !/\d/u.test(before)) &&
+        (!/\d$/u.test(keyword) || !/\d/u.test(after))) return true;
+    index = title.indexOf(keyword, index + 1);
   }
   return false;
 }
 
 /**
- * 结果相关性过滤：丢弃与关键词无关的条目。
- * 全部不相关时返回空列表，不能把源站默认列表当作搜索结果。
+ * 关键词只解析一次。
+ * filterRelevantResults 会对同一个查询过滤几百上千条结果，
+ * 关键词的归一化、季数解析、分词结果对每条都相同，没必要重复算。
  */
+interface PreparedQuery {
+  normalized: string;
+  season?: { base: string; season: number; explicit: boolean };
+  tokens: string[];
+}
+
+function prepareQuery(wd: string): PreparedQuery | undefined {
+  const normalized = normalizeTitle(wd);
+  if (!normalized) return undefined;
+  return {
+    normalized,
+    // 查询侧允许「庆余年2」这种无空格写法
+    season: parseSeasonSuffix(wd, false, false),
+    tokens: wd.trim().split(/\s+/).map(normalizeTitle).filter(Boolean),
+  };
+}
+
+function matchesPrepared(nName: string, query: PreparedQuery): boolean {
+  if (includesKeyword(nName, query.normalized)) return true;
+  return query.tokens.length > 1 && query.tokens.every((token) => includesKeyword(nName, token));
+}
+
+function isRelevantPrepared(name: string, query: PreparedQuery): boolean {
+  const nName = normalizeTitle(name);
+  if (!nName) return false;
+  const titleSeason = parseSeasonSuffix(name, true);
+  if (query.season && titleSeason) {
+    if (query.season.season !== titleSeason.season) return false;
+    if (query.season.explicit || titleSeason.explicit) {
+      const baseQuery = prepareQuery(query.season.base);
+      if (baseQuery) return matchesPrepared(normalizeTitle(titleSeason.base), baseQuery);
+    }
+  }
+  return matchesPrepared(nName, query);
+}
+
+/**
+ * 忽略标点和大小写，多词查询要求每个词都命中。
+ * 独立的末尾数字也可匹配明确的中文季数后缀；
+ * 标题内部的数字与四位年份不作为季数别名。
+ */
+export function isRelevant(name: string, wd: string): boolean {
+  const query = prepareQuery(wd);
+  if (!query) return true;
+  return isRelevantPrepared(name, query);
+}
+
+/** 丢弃无关结果；即使全部不相关，也不能返回源站的原始目录。 */
 export function filterRelevantResults<T extends { name?: string }>(items: T[], wd: string): T[] {
-  return items.filter((item) => isRelevant(item.name || '', wd));
+  const query = prepareQuery(wd);
+  if (!query) return items;
+  return items.filter((item) => isRelevantPrepared(item.name || '', query));
 }
 
 /** 展示层相关度排序：精确标题优先，同档保留源返回顺序，不修改缓存数组。 */

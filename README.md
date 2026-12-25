@@ -57,7 +57,7 @@ LibreTV 的来源说明和开源许可证继续保留。项目内仍使用部分
 
 - 管理页面验证成功前不请求管理数据；密钥仅保存在页面内存，刷新或退出后需要重新输入。
 - 所有 `/api/admin/*` 请求必须携带 `Authorization: Bearer <ADMIN_KEY>`。无密钥或错误密钥返回 401；服务器未设置 `ADMIN_KEY` 返回 503。访客 Cookie、访客密码和免密码模式均不能授权管理接口。
-- 后台按网站设置、内容与播放、点播源、直播源、配置订阅、资源目录、数据管理和访问统计分组。前台不再提供设置抽屉。
+- 后台按网站设置、内容与播放、点播源、直播源、配置订阅、资源目录、数据管理和访问统计分组。前台「设备偏好」只调整当前设备的播放和推荐选项。
 - 网站名称、简介、公告、成人内容过滤、首页推荐与来源、广告切片过滤、自动连播、视频缓存、封面直连/本站代理/自定义代理统一保存并下发。后台配置覆盖访客旧偏好，旧浏览器配置仍保留，可在数据管理中显式迁移到全站草稿。
 - 数据源支持增删改、启停、排序、搜索筛选和批量检测；订阅由后台同步为源快照，沿用 TVBOX/LibreTV 解析和 SSRF 校验。支持公网 T4 接口及项目内 Node drpyS 规则；订阅提供的远程 JAR/JS/Python 文件仍不会自动执行。重新同步更新快照，关闭订阅后该订阅的源不再下发；检测或解析成功不代表已经验证播放。
 - 数据管理支持全站配置备份恢复、源列表导出/公开链接发布、旧浏览器设置迁移、当前浏览器数据与观看历史恢复、缓存清理与自动停用源恢复。设备数据操作只影响当前浏览器。
@@ -83,7 +83,7 @@ LibreTV 的来源说明和开源许可证继续保留。项目内仍使用部分
 
 每轮访问目录中的全部不同配置地址，包括同一源 `subscriptionUrls` 中的所有入口，按四个入口并发抓取，复用现有 TVBOX / LibreTV 解析及公网地址校验；不执行订阅提供的远程 Spider。内置「央视公开点播」独立保留在点播列表，旧的持久化目录读取时也会加入，后台停用选择保持有效。两个入口返回同一接口时，合并成一个源对象并保留两个出处；一个入口失败时，继续使用另一个入口及失败入口上次成功的数据。刷新后原子写入 `DATA_DIR/source-presets.json`，执行报告写入 `DATA_DIR/source-sync-report.json`，其中记录各入口的成功、失败、旧数据保留情况及下次执行时间。全部入口失败时仅写报告，保留完整旧快照；同一周期不会因重启反复请求。刷新成功仅证明配置可拉取和解析，不保证所有接口可搜索或视频可播放。
 
-已提供私有目录或快照，且首次启动未指定 `DEFAULT_SUBSCRIPTIONS` 时，通过一条「资源目录自动更新」订阅读取统一快照；有持久化快照时优先读取，无需访客浏览器抓取远程配置。已保存站点配置中的这条订阅每次读取时跟随刷新结果，保留管理员的名称、订阅开关及各源启停选择；关闭或删除它可停止向访客下发目录源。显式 `DEFAULT_SUBSCRIPTIONS` 替换默认目录订阅；保存为空也不会自动补回预置源。此前保存的各入口订阅仍由管理员单独管理，要切换为统一自动目录，可在后台「资源目录」点击「导入自动更新目录」并保存，按需要关闭此前的入口订阅。网站设置、手动源和其他订阅不会被定时任务修改。
+已提供私有目录或快照，且首次启动未指定 `DEFAULT_SUBSCRIPTIONS` 时，通过一条「资源目录自动更新」订阅读取统一快照；有持久化快照时优先读取，无需访客浏览器抓取远程配置。已保存站点配置中的这条订阅每次读取时跟随刷新结果，保留管理员的名称、订阅开关及各源启停选择；关闭或删除它可停止向访客下发目录源。显式 `DEFAULT_SUBSCRIPTIONS` 替换默认目录订阅；保存为空也不会自动补回预置源。此前保存的各入口订阅仍由管理员单独管理，要切换为统一自动目录，可在后台「资源目录」点击「导入自动更新目录」并保存，按需要关闭此前的入口订阅。目录刷新不修改网站设置、手动源或其他订阅。
 
 Docker Compose 挂载持久化数据卷到 `/app/data`，默认实际卷名为 `mqtv-data`。迁移已有部署时，通过 `MQTV_DATA_VOLUME` 指定原来的实际卷名。镜像由本仓库 CI 构建，更新时保留数据卷。当前文件存储用于单实例、可写持久磁盘部署，不支持多个实例共同写入或无持久磁盘的平台。
 
@@ -151,6 +151,20 @@ docker compose -f docker-compose.prod.yml up -d --no-build --wait --wait-timeout
 
 管理后台对外部署请使用 HTTPS，保护请求携带的管理密钥。版本号以 `package.json` 为准，健康检查 `/api/health` 仅返回就绪状态与版本，不返回数据源或凭证。
 
+### 免 Docker 运行（独立包）
+
+在本仓库的 GitHub Actions 中手动运行 **MQTV standalone**，下载并解压构建产物。工作流只上传构建产物，不创建 Release。使用 Node.js 22 或 24，在含有 `SHA256SUMS` 的目录中执行以下命令。先在服务环境中配置并保管好 `ADMIN_KEY`，升级时沿用原来的密钥和数据目录。
+
+```bash
+sha256sum -c SHA256SUMS
+mkdir -p mqtv mqtv-data
+tar -xzf mqtv-*-standalone.tar.gz -C mqtv
+cd mqtv
+DATA_DIR="$PWD/../mqtv-data" PORT=8080 node server.js
+```
+
+独立包包含主站、静态文件和运行时依赖。使用 drpy 源时需要单独运行并配置 drpy 服务。
+
 ### 手动运行
 
 ```bash
@@ -178,12 +192,13 @@ ADMIN_KEY=replace-with-your-generated-key npm start   # 监听 8080
 | `SEARCH_SOURCE_TIMEOUT_MS` | 否 | 单个搜索源的总死线（毫秒，3s-60s，默认 10000）：该源所有分页请求须在时限内完成，到点中断并将其标记为「超时」；健康度自动停用也以此为超时判定依据 |
 | `USER_AGENT` | 否 | 代理请求使用的 UA（豆瓣封面防盗链等场景），默认 Chrome UA |
 | `FALLBACK_CORS_PROXY` | 否 | 豆瓣推荐数据直连被拒时降级使用的 CORS 代理地址 |
-| `COOKIE_SECURE` | 否 | 显式覆盖会话 cookie 的 `Secure` 标记（`true` / `false`）；默认按请求协议自动推导。反向代理未正确传递 `x-forwarded-proto` 导致 HTTPS 下登录失效时，设为 `true` 可解 |
 | `60S_API_BASE` | 否 | 影视榜单推荐源（60s API）实例地址，默认 `https://60s.crystelf.top`；有限流，高频使用可[自部署](https://github.com/vikiboss/60s) |
 | `DEFAULT_LIVE_SOURCES` | 否 | 预置直播源（M3U 订阅），JSON 数组：`[{"name":"源名","url":"https://.../list.m3u","epg":"https://.../epg.xml.gz"}]`，`epg` 为可选的 XMLTV 节目单地址 |
-| `DEFAULT_SUBSCRIPTIONS` | 否 | 预置数据源订阅（LibreTV-SourceList JSON 链接，也接受 TVBOX 配置地址），JSON 数组：`["https://.../sources.json", {"url":"https://.../list.json","name":"名称"}]`。初始化后台订阅，需管理员同步并保存快照 |
+| `DEFAULT_SUBSCRIPTIONS` | 否 | 预置数据源订阅（LibreTV-SourceList JSON 链接，也接受 TVBOX 配置地址），JSON 数组：`["https://.../sources.json", {"url":"https://sources.example/list.json","name":"名称","refreshDays":10}]`。仅用于初始化。保存配置后按 `refreshDays` 指定的天数自动同步，省略时手动同步 |
 | `DEFAULT_RECOMMEND_SOURCE` | 否 | 首页推荐数据源的默认值（`douban` / `bangumi` / `hot-list`，出厂默认 `hot-list`）；初始化后台推荐来源，保存后以后台配置为准 |
 | `LIVE_ALLOW_PRIVATE` | 否 | 设为 `1` 时允许直播流代理访问内网/保留地址（自建 IPTV 场景），默认关闭以维持 SSRF 防护 |
+| `HTTPS_PROXY` / `HTTP_PROXY` | 否 | 出网代理地址（如 `http://127.0.0.1:7897`）。采集站被 Cloudflare 拦截、或目标站在本地网络不可达时使用；不设置则直连。**系统代理设置（macOS/Windows 系统代理）不会被 Node 继承，必须在此显式配置**，否则表现为「浏览器能访问、服务端请求却 403/超时」。**注意：走代理时连接层的 SSRF / DNS Rebinding 校验不再生效**（TCP 与 DNS 由代理完成），仅保留应用层校验，请只配置可信代理 |
+| `NO_PROXY` / `no_proxy` | 否 | 例外列表（逗号分隔），命中的目标直连不走代理。建议把视频 CDN 域名加进来，避免播放流量绕行代理导致卡顿 |
 
 ## 使用说明
 
@@ -192,11 +207,14 @@ ADMIN_KEY=replace-with-your-generated-key npm start   # 监听 8080
 3. **播放**：点击搜索结果进入 `/watch`，在播放页选择线路和剧集；支持快捷键（空格/←→/↑↓/F/Alt+←→）、移动端长按 3 倍速、自动连播、换源测速。观看/暂停时后续分片自动缓存到本地（后台「内容与播放」中可关闭），播放页可「下载本集」（TS/MP4）离线观看。
 4. **进度与历史**：自动保存在本设备 IndexedDB，仅定位信息入库，播放时自动同步最新剧集。
 5. **配置迁移**：管理后台 → 数据管理（兼容旧版 LibreTV-Settings JSON 的历史记录迁移）。
+6. **设备偏好**：点齿轮可切换自动跳过片段、音量增强和底部细进度条。后台选用豆瓣推荐时，还可修改「为你推荐」的分类，向下滚动或点击加载更多。
+7. **选线路与跳过片段**：点击卡片直接播放，展开线路可先查看普通 CMS 的探测画质。央视、T4 和 drpy 显示实际播放时测得的画质。在播放页「跳过标记」中设置片头、中段或片尾，后续剧集沿用本剧标记。
+8. **保存下载**：直连下载失败时可在下载设置中开启「经服务器中转下载」，新任务会消耗服务器带宽。下载列表中显示「已生成，待保存」时，点击「保存到设备」可再次保存已生成的文件。
 
 ## 直播 / IPTV
 
 1. **添加直播源**：管理后台 → 直播源 → 填入 M3U/M3U8 地址（可选填 XMLTV 节目单地址），添加后可检测列表并显示频道数量，保存后全站生效；也可在「管理后台 → 配置订阅」中与点播源一起订阅导入；部署者还可用 `DEFAULT_LIVE_SOURCES` 环境变量预置。
-2. **观看**：进入「直播」页，按分组标签筛选或搜索频道，点击即播；支持 HLS（m3u8）与 HTTP-FLV 两种直播流，直连失败自动走代理通道重试。
+2. **观看**：进入「直播」页，展开分组或搜索频道，点击即播；支持 HLS（m3u8）与 HTTP-FLV 两种直播流，直连失败自动走代理通道重试。
 3. **节目单**：频道带 `tvg-id` 且订阅配置了 EPG 地址时，展示当前/接下来节目与播放进度。
 4. **收藏与导出**：频道可收藏；订阅可一键导出为标准 M3U 文件，供 PotPlayer / VLC 等外部播放器使用。
 
@@ -275,9 +293,26 @@ ADMIN_KEY=replace-with-your-generated-key npm start   # 监听 8080
 - **格式容错**：配置里的 `//` 注释、尾随逗号、字符串内未转义的换行会自动修正后再解析（共享配置中很常见，TVBOX 客户端用的 fastjson 同样容忍这些写法）；
 - 其他限制：订阅地址需直接返回 JSON（Base64 / 压缩包装的分享链接不支持）；TVBOX「多仓」配置（顶层为 `urls` 数组）不支持，请填单仓配置；地址公网校验、去重与数量上限与上方格式完全一致。
 
+### 兼容接口目录（source-catalog）
+
+订阅地址也可以填一份**接口目录**——裸数组，元素为 `{ "name": "...", "baseUrl": "..." }`：
+
+```json
+[
+  { "name": "示例接口", "baseUrl": "https://example.com/api.php/provide/vod" },
+  { "name": "已停用的接口", "baseUrl": "https://old.example.com/api.php/provide/vod", "enabled": false }
+]
+```
+
+- 只导入 `baseUrl`（点播接口），**不含直播源**；`enabled` 缺省视为启用，写 `false` 的条目跳过并在结果里计数；
+- 顶层数组**全部条目都带 `baseUrl`** 才按接口目录解析；混用 `baseUrl` 与 `url` 两种条目会直接报格式错误，避免其中一批被静默丢弃；
+- 地址归一化、去重与数量上限与 LibreTV 源列表一致（`baseUrl` 去尾部斜杠与空的 `?` / `#`）。
+
 ### 订阅行为
 
 - **订阅与同步**：管理后台 → 配置订阅 → 添加名称和地址 → 同步订阅 → 保存配置。重新同步整体替换该订阅的源快照，并保留相同地址的标识与启停状态。
+- **自动刷新**：普通订阅可填写 1–365 天的刷新周期，留空时只手动同步。持续运行的生产 Node 服务每分钟检查一次已保存且启用的订阅，每轮最多处理 5 条，同时拉取 2 条。失败时保留上次快照，连续失败 3 次暂停，手动同步成功并保存后恢复。统一资源目录仍按每四天的周期刷新。`CATALOG_AUTO_SYNC=0` 同时关闭这两类定时任务。
+- **导出 TVBox**：在后台「数据管理 → 数据源分享」导出普通 CMS 与 M3U 直播源及其 EPG。依赖专用解析的央视、T4 和 drpy 源会跳过。
 - **管理边界**：访客只收到已启用的源快照，不收到订阅链接，也不在浏览器中自动同步。关闭或删除订阅后不再下发其源；同一地址被另一个已启用订阅或手动源引用时仍可使用。收藏和观看历史保留在设备中。
 - **导出分享**：后台数据管理可导出已启用源，或经确认发布到第三方公开粘贴板（paste.rs，失败降级 0x0.st）。生成的内容公开可读，每次发布生成新链接；长期稳定链接可自行托管导出的 JSON。
 
@@ -297,7 +332,6 @@ npm run typecheck
 ## 安全说明
 
 - 管理密钥由服务器环境变量配置，后台登录后在页面内存中保存，管理请求通过 Bearer 请求头验证；前台不再要求访问密码。
-- 登录接口有 IP 速率限制（10 次 / 10 分钟）。
 - 代理内置 SSRF 防护：拒绝内网/保留地址（含 DNS 解析后校验），仅放行 http(s)。
 - 前台搜索与播放接口公开访问；管理接口始终单独校验管理密钥，隐藏页面入口不替代鉴权。
 
@@ -314,6 +348,9 @@ npm run typecheck
 | [Joyflix](https://github.com/jeffernn/Joyflix-Mac-Objective-C) | macOS 原生影视聚合客户端（Objective-C） |
 | [MoonCakeTV](https://github.com/MoonCakeTV/MoonCakeTV) | 影视聚合搜索站（Next.js），文件存储、一键脚本部署 |
 | [OrangeTV](https://github.com/djteang/OrangeTV) | 跨平台影视聚合播放器（Next.js），Kvrocks/Redis/Upstash 多存储与多端同步 |
+| [NextTV](https://github.com/SeqCrafter/NextTV) | 影视聚合站（Next.js + Zustand），支持弹幕 |
+| [DpadTV](https://github.com/AresCNZJ/DpadTV) | Android TV 原生客户端（Kotlin + Media3/ExoPlayer），对接自建服务端，不依赖 WebView |
+| [LibreTV-for-HarmonyOS](https://github.com/panhaichen-creator/LibreTV-for-HarmonyOS) | HarmonyOS NEXT 原生客户端（ArkTS + ArkUI + AVPlayer） |
 
 > 旧版 LibreTV（静态 HTML + Express）完整代码见 [backup-2025 分支](https://github.com/LibreSpark/LibreTV/tree/backup-2025)。
 

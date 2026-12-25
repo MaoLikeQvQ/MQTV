@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
-import { cmsRequestHeaders, parseDetail, parseDetailPageHtml } from '@/lib/cms-parser';
+import { cmsDetailUrl, cmsRequestHeaders, isValidVodId, parseCmsJson, parseDetail, parseDetailPageHtml } from '@/lib/cms-parser';
 import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
 import { checkUpstreamAllowed } from '@/lib/ssrf';
 import { isCctvSource } from '@/lib/cctv-source';
@@ -38,7 +38,7 @@ export async function GET(req: Request) {
   const source = parseSource(url.searchParams.get('source'));
   const baseUrl = (url.searchParams.get('baseUrl') || '').trim(); // 可选：详情页根地址
 
-  if (!id || id.length > 12000 || !/^[\w-]+$/.test(id)) {
+  if (!isValidVodId(id)) {
     return NextResponse.json({ error: '无效的视频ID' }, { status: 400 });
   }
   if (!source) {
@@ -47,8 +47,8 @@ export async function GET(req: Request) {
 
   try {
     // 命中 60s 缓存直接返回（仅缓存成功拿到剧集的结果）
-    const detailRootForCache = (source.detail || baseUrl || '').replace(/\/+$/, '');
-    const cacheKey = `detail:${source.type || 'cms'}:${source.url}|${detailRootForCache}|${id}`;
+    const detailRoot = (source.detail || baseUrl || new URL(source.url).origin).replace(/\/+$/, '');
+    const cacheKey = `detail:${source.type || 'cms'}:${source.url}|${detailRoot}|${id}`;
     const cached = getCache<VideoDetail>(cacheKey);
     if (cached) {
       return NextResponse.json(cached);
@@ -75,12 +75,11 @@ export async function GET(req: Request) {
     let resolved: VideoDetail | null = null;
 
     // 1) 标准列表接口
-    const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
+    const api = cmsDetailUrl(source.url, id);
     const res = await fetchUpstream(api, { timeoutMs: 10000, headers: cmsRequestHeaders() });
     if (res.ok) {
-      const data = await res.json();
       try {
-        const detail = parseDetail(data, source);
+        const detail = parseDetail(parseCmsJson(await res.text()), source);
         if (detail.episodes.length > 0) {
           resolved = detail;
         }
@@ -90,9 +89,8 @@ export async function GET(req: Request) {
       }
     }
 
-    // 2) 详情页 HTML 提取（detail 地址优先，否则用 API 地址推导）
-    const detailRoot = (source.detail || baseUrl || '').replace(/\/+$/, '');
-    if (!resolved && detailRoot && /^https?:\/\//.test(detailRoot)) {
+    // 2) 详情页 HTML 提取
+    if (!resolved && /^https?:\/\//.test(detailRoot)) {
       const detailVerdict = await checkUpstreamAllowed(detailRoot);
       if (!detailVerdict.ok) {
         return NextResponse.json({ error: detailVerdict.reason }, { status: 400 });

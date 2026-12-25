@@ -5,6 +5,7 @@ import { db, exportConfig, MAX_HISTORY, type HistoryEntry } from '@/lib/db';
 import { PERSIST_KEY, flushPendingPersist } from '@/lib/persist-storage';
 import type { SiteConfig } from '@/lib/site-config-types';
 import { MAX_CONFIG_BYTES, parseSiteConfig } from '@/lib/site-config-validation';
+import { buildTvboxConfig } from '@/lib/tvbox-export';
 import { keyBelongsToSubscription, subKeyPrefix, useAppStore } from '@/lib/store';
 import { clearVideoCache, getCacheSummary, loadCacheSettings, saveCacheSettings, VIDEO_CACHE_NAME, type CacheSummary } from '@/lib/video-cache';
 
@@ -202,8 +203,16 @@ export function AdminDataPanel({ config, onChange, request, report }: Props) {
         report('已导入全站配置到草稿，请保存配置');
       })} /></label>
     </Group>
-    <Group title="数据源分享" description="导出草稿中已启用的点播源和直播源，可用于其他 LibreTV 的数据源订阅。">
+    <Group title="数据源分享" description="导出草稿中已启用的数据源。TVBox 仅支持 CMS 点播和 M3U 直播，自动跳过央视专用接口和 Spider。">
       <button className="btn-ghost" disabled={busy} onClick={() => void run(() => { download('LibreTV-SourceList', sourceList()); report('数据源列表已导出'); })}>导出数据源列表</button>
+      <button className="btn-ghost" disabled={busy} onClick={() => void run(() => {
+        const list = sourceList();
+        const box = buildTvboxConfig(list);
+        if (!box.sites.length && !box.lives.length) throw new Error('请先启用适用于 TVBox 的 CMS 点播源或 M3U 直播源');
+        const skipped = list.sources.length + list.liveSources.length - box.sites.length - box.lives.length;
+        download('MQTV-TVBox', box);
+        report(`已导出 TVBox 配置，含 ${box.sites.length} 个点播源、${box.lives.length} 个直播源${skipped ? `，跳过 ${skipped} 个不兼容、重复或超限的源` : ''}`);
+      })}>导出 TVBox</button>
       <button className="btn-ghost" disabled={busy} onClick={() => void run(async () => {
         const payload = sourceList();
         if (!payload.sources.length && !payload.liveSources.length) throw new Error('请先启用至少一个数据源');
@@ -247,7 +256,7 @@ export function AdminDataPanel({ config, onChange, request, report }: Props) {
           flushPendingPersist(); localStorage.setItem(PERSIST_KEY, next.settings);
           await useAppStore.persist.rehydrate();
           // 管理页恢复设备配置后，后续迁移应读取刚恢复的数据，而非旧的运行时快照。
-          useAppStore.setState({ managed: false, managedLocalConfig: undefined });
+          useAppStore.setState((state) => ({ ...state.managedLocalConfig, managed: false, managedLocalConfig: undefined }));
         }
         if (next.cache) saveCacheSettings(next.cache);
         report('当前浏览器数据已恢复；旧设置可另行迁移到全站草稿');

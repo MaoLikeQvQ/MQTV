@@ -1,3 +1,4 @@
+import { isProxiedUri, PROXY_BASE } from './m3u8';
 import { parseM3u8Playlist, type ParsedPlaylist } from './m3u8-parse';
 import { StreamingTransmuxer } from './mp4-transmuxer';
 
@@ -66,6 +67,15 @@ function dlChunkKey(taskId: string, index: number): string {
   return `${DL_CHUNK_ORIGIN}/${encodeURIComponent(taskId)}/${index}`;
 }
 
+/**
+ * 是否具备断点缓存能力。Cache Storage 只在安全上下文（HTTPS / localhost）存在，
+ * HTTP 部署、部分 WebView 与旧浏览器都没有它。下载链路依赖它暂存分片，
+ * 缺了只能提前告知，而不是等 caches.open 抛出裸的 ReferenceError。
+ */
+export function supportsChunkCache(): boolean {
+  return typeof caches !== 'undefined';
+}
+
 export async function clearDownloadChunks(taskId: string): Promise<void> {
   try {
     if (typeof caches === 'undefined') return;
@@ -76,10 +86,53 @@ export async function clearDownloadChunks(taskId: string): Promise<void> {
   } catch { /* 忽略 */ }
 }
 
+/**
+ * 分片取回失败。retryable=false 表示确定性失败——源站根本没有这个分片（404/410）。
+ * 这类缺失在采集站很常见：m3u8 完整列出了整集，但服务器上的分片是转码/上传
+ * 不完整的产物。对它重试只会白等（3 次退避共 6 秒），而且最终必然失败——
+ * 播放侧 hls.js 会直接跳过这类分片，所以表现为「能播、下不了」。
+ */
+class SegmentFetchError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean
+  ) {
+    super(message);
+  }
+}
+
 async function fetchSegment(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
   const res = await fetch(url, { signal: AbortSignal.any([AbortSignal.timeout(SEGMENT_TIMEOUT_MS), signal]), headers: { Accept: '*/*' } });
-  if (!res.ok) throw new Error(`分片 HTTP ${res.status}`);
+  if (!res.ok) {
+    // 5xx / 408 / 429 多为源站抖动或限流，值得退避重试；其余 4xx 视为确定性缺失
+    const retryable = res.status >= 500 || res.status === 408 || res.status === 429;
+    throw new SegmentFetchError(`HTTP ${res.status}`, retryable);
+  }
   return res.arrayBuffer();
+}
+
+/**
+ * 取回单个分片（含退避重试）。返回 undefined 表示任务已中止，调用方应直接 return。
+ * 4xx 视为源站确定性缺失：立刻抛错并提示换源，不做无谓的退避重试。
+ */
+async function fetchSegmentWithRetry(
+  url: string,
+  index: number,
+  signal: AbortSignal
+): Promise<ArrayBuffer | undefined> {
+  for (let retry = 0; retry < MAX_SEGMENT_RETRIES; retry++) {
+    if (signal.aborted) return undefined;
+    try {
+      return await fetchSegment(url, signal);
+    } catch (err) {
+      if (signal.aborted) return undefined;
+      if (err instanceof SegmentFetchError && !err.retryable) {
+        throw new Error(`分片 ${index} 源站缺失（${err.message}），该来源无法完整下载，建议更换来源`);
+      }
+      await new Promise((r) => setTimeout(r, 1000 * (retry + 1)));
+    }
+  }
+  throw new Error(`分片 ${index} 下载失败（已重试 ${MAX_SEGMENT_RETRIES} 次）`);
 }
 
 /**
@@ -124,6 +177,66 @@ export interface DownloadJobOptions {
   onProgress: (p: DownloadProgress) => void;
   /** 在用户手势内选好的保存目标 */
   target: import('./download-saver').SaveTarget;
+  /**
+   * 经服务器中转下载：m3u8 改由 /api/proxy 拉取，返回内容里的分片/key 已按代理
+   * 地址重写，于是整集流量同源经过服务器——源站跨域 / 防盗链 / 混合内容导致
+   * 直连失败时的兜底。默认关闭（服务器带宽成本由部署者承担）。
+   */
+  proxy?: boolean;
+}
+
+/** 无 Cache Storage 的降级：串行下载并立即写出，不落缓存（无断点、并发 1） */
+async function runStreamingJob(ctx: {
+  parsed: ParsedPlaylist;
+  format: 'TS' | 'MP4';
+  aesKey?: ArrayBuffer;
+  target: DownloadJobOptions['target'];
+  pause: PauseResumeController;
+  signal: AbortSignal;
+  total: number;
+  report: (current: number, total: number, status: DownloadProgress['status']) => void;
+}): Promise<void> {
+  const { parsed, format, aesKey, target, pause, signal, total, report } = ctx;
+  // MP4 转封装同样是流式的：push 一片立刻产出 fMP4 片段写出，无需聚合整集
+  const transmuxer =
+    format === 'MP4' ? new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration }) : undefined;
+  for (let i = 1; i <= total; i++) {
+    if (signal.aborted) return;
+    await pause.waitIfPaused();
+    const buffer = await fetchSegmentWithRetry(parsed.segments[i - 1].url, i, signal);
+    if (!buffer) return;
+    let data: ArrayBuffer = buffer;
+    if (aesKey && parsed.aesConf) {
+      data = await decryptSegment(buffer, aesKey, parsed.aesConf.iv, parsed.mediaSequence, i - 1);
+    }
+    if (transmuxer) await transmuxer.pushAndTransmux(new Uint8Array(data));
+    else await target.write(new Uint8Array(data));
+    report(i, total, 'downloading');
+  }
+  if (transmuxer) await transmuxer.finish();
+  else await target.close();
+}
+
+/**
+ * 把解析阶段的失败翻译成可操作的原因。浏览器直连被 CORS / 混合内容 / DNS 拦下时，
+ * fetch 只会给出 `TypeError: Failed to fetch`——对用户没有任何信息量。而下载链路
+ * 没有播放器那样的代理回退（player-shell 遇直连致命错误会改走 /api/proxy），
+ * 所以「能播不能下」多半卡在这里，必须把下一步该做什么讲清楚。
+ */
+function describeParseFailure(url: string, err: unknown): string {
+  const reason = err instanceof Error ? err.message : '未知错误';
+  const base = `播放列表解析失败：${reason}`;
+  if (!/failed to fetch|networkerror|load failed/i.test(reason)) return base;
+  if (isMixedContentBlocked(url)) {
+    return `${base}——该来源是 HTTP 地址，HTTPS 页面无法直连下载（混合内容被拦截），建议更换来源`;
+  }
+  return `${base}——无法直连该来源（跨域限制或域名不可达），建议更换来源`;
+}
+
+/** 页面是 HTTPS 而目标是 http:// 时，浏览器按混合内容策略直接拦截 */
+function isMixedContentBlocked(target: string): boolean {
+  if (typeof location === 'undefined' || location.protocol !== 'https:') return false;
+  return /^http:\/\//i.test(target);
 }
 
 /**
@@ -134,6 +247,12 @@ export interface DownloadJobOptions {
 export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   const { taskId, url, format, signal, pause, onProgress, target } = opts;
   const concurrency = Math.min(Math.max(opts.concurrency ?? 8, 1), 16);
+
+  // 内部硬停控制器：任一 worker 判失败就掐掉其余 worker。否则 Promise.all 已经
+  // reject、任务早已标记失败，后台 worker 还在继续请求分片耗流量。与外部 signal
+  // 组合后，用户取消（外部 abort）的语义保持不变。
+  const hardStop = new AbortController();
+  const jobSignal = AbortSignal.any([signal, hardStop.signal]);
 
   const report = (current: number, total: number, status: DownloadProgress['status'], message?: string) => {
     onProgress({
@@ -146,11 +265,15 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   };
 
   // —— 解析（重试 2 次） ——
+  // 代理模式：m3u8 经 /api/proxy 拉取，代理会把内容里的分片/key 一并重写为代理
+  // 地址，因此后续分片请求自动同源——这是直连被 CORS / 混合内容拦下时的兜底
+  // （与播放器一致：player-shell 遇致命直连错误也会改走代理）。
+  const playlistUrl = opts.proxy && !isProxiedUri(url) ? `${PROXY_BASE}${encodeURIComponent(url)}` : url;
   let parsed: ParsedPlaylist;
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      parsed = await parseM3u8Playlist(url, 0, undefined, { stripLeadAd: true });
+      parsed = await parseM3u8Playlist(playlistUrl, 0, undefined, { stripLeadAd: true });
       lastErr = undefined;
       break;
     } catch (err) {
@@ -158,9 +281,14 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
     }
   }
   if (lastErr || !parsed!) {
-    throw new Error(`播放列表解析失败：${lastErr instanceof Error ? lastErr.message : '未知错误'}`);
+    throw new Error(describeParseFailure(url, lastErr));
   }
   if (parsed.byterange) throw new Error('该集使用 BYTERANGE 分片，暂不支持下载');
+  // AES-CBC 解密只适用于标准 AES-128；SAMPLE-AES 等方案强行按 AES-CBC 解
+  // 只会得到损坏产物（或密钥加载失败），必须在下载前明确拒绝。
+  if (parsed.aesConf && parsed.aesConf.method !== 'AES-128') {
+    throw new Error(`不支持的加密方式 ${parsed.aesConf.method}（仅支持 AES-128）`);
+  }
 
   const total = parsed.segments.length;
   report(0, total, 'downloading');
@@ -168,9 +296,17 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   // —— AES key 预取 ——
   let aesKey: ArrayBuffer | undefined;
   if (parsed.aesConf) {
-    const res = await fetch(parsed.aesConf.uri, { signal });
+    const res = await fetch(parsed.aesConf.uri, { signal: jobSignal });
     if (!res.ok) throw new Error(`解密密钥加载失败：HTTP ${res.status}`);
     aesKey = await res.arrayBuffer();
+  }
+
+  // —— 无 Cache Storage（HTTP 页面 / 老浏览器）：退化为串行「边下边写」 ——
+  // 没有断点、并发为 1，但功能可用；原先这条路径是直接失败的
+  if (!supportsChunkCache()) {
+    await runStreamingJob({ parsed, format, aesKey, target, pause, signal: jobSignal, total, report });
+    if (!jobSignal.aborted) report(total, total, 'done');
+    return;
   }
 
   // —— 并发下载分片（Cache Storage 断点） ——
@@ -185,42 +321,46 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   report(current, total, 'downloading');
 
   const worker = async (): Promise<void> => {
-    while (cursor < total) {
-      if (signal.aborted) return;
-      await pause.waitIfPaused();
+    while (true) {
+      if (jobSignal.aborted) return;
+      // 占号必须紧跟循环条件、在任何 await 之前：并发 worker 会同时停在循环顶部，
+      // 那时 cursor 还是同一个值；先 await 再 ++ 就会各自越过 total 取到不存在的
+      // 分片号——分片数 ≤ 并发数时必然发生，长视频则在尾部偶发——
+      // 表现为 parsed.segments[index - 1] 为 undefined 的 TypeError。
+      if (cursor >= total) return;
       const index = ++cursor; // 1 基
-      if (signal.aborted) return;
       await pause.waitIfPaused();
+      if (jobSignal.aborted) return;
       const cached = await cache.match(new Request(chunkKey(index)));
       if (cached) {
         // 已在恢复预统计里计入，不再累加——否则续传时进度重复计数超过 100%
         continue;
       }
-      const seg = parsed.segments[index - 1];
-      let buffer: ArrayBuffer | undefined;
-      for (let retry = 0; retry < MAX_SEGMENT_RETRIES; retry++) {
-        if (signal.aborted) return;
-        try {
-          buffer = await fetchSegment(seg.url, signal);
-          break;
-        } catch {
-          if (signal.aborted) return;
-          await new Promise((r) => setTimeout(r, 1000 * (retry + 1)));
-        }
+      const buffer = await fetchSegmentWithRetry(parsed.segments[index - 1].url, index, jobSignal);
+      if (!buffer) return;
+      try {
+        await cache.put(
+          new Request(chunkKey(index)),
+          new Response(buffer.slice(0), { headers: { 'Content-Type': 'video/mp2t' } })
+        );
+      } catch (err) {
+        // 配额不足等存储层错误：浏览器原文（QuotaExceededError）用户看不懂
+        throw new Error(
+          `分片缓存写入失败（浏览器存储空间可能不足）：${err instanceof Error ? err.message : String(err)}`
+        );
       }
-      if (!buffer) {
-        throw new Error(`分片 ${index} 下载失败（已重试 ${MAX_SEGMENT_RETRIES} 次）`);
-      }
-      await cache.put(
-        new Request(chunkKey(index)),
-        new Response(buffer.slice(0), { headers: { 'Content-Type': 'video/mp2t' } })
-      );
       current += 1;
       report(current, total, 'downloading');
     }
   };
-  await Promise.all(Array.from({ length: concurrency }, worker));
-  if (signal.aborted) return;
+  try {
+    await Promise.all(Array.from({ length: concurrency }, worker));
+  } catch (err) {
+    // 先把在途的其它 worker 掐掉再向上抛：任务已判失败，不该继续耗流量
+    hardStop.abort();
+    throw err;
+  }
+  if (jobSignal.aborted) return;
 
   // —— 顺序写出（转封装 / 拼接） ——
   report(total, total, 'processing');
@@ -229,7 +369,7 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
     // → 播放器显示 13:15:21），必须在写出 initSegment 前回填真实值
     const transmuxer = new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration });
     for (let i = 1; i <= total; i++) {
-      if (signal.aborted) return;
+      if (jobSignal.aborted) return;
       await pause.waitIfPaused();
       const resp = await cache.match(new Request(chunkKey(i)));
       if (!resp) throw new Error(`分片 ${i} 缓存丢失，请重试`);
@@ -242,7 +382,7 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
     await transmuxer.finish();
   } else {
     for (let i = 1; i <= total; i++) {
-      if (signal.aborted) return;
+      if (jobSignal.aborted) return;
       await pause.waitIfPaused();
       const resp = await cache.match(new Request(chunkKey(i)));
       if (!resp) throw new Error(`分片 ${i} 缓存丢失，请重试`);

@@ -1,6 +1,6 @@
 'use client';
 
-import type { SearchResponse, SearchStreamEvent, SourceSearchOutcome, VideoDetail, DoubanResponse, BangumiCalendarResponse, AuthStatusResponse, SourceConfig, SearchResultItem, LivePlaylistResponse, LiveEpgResponse, SourceListPayload } from './types';
+import type { SearchResponse, SearchStreamEvent, SourceSearchOutcome, VideoDetail, DoubanResponse, BangumiCalendarResponse, AuthStatusResponse, SourceConfig, SearchResultItem, LivePlaylistResponse, LiveEpgResponse, SourceListPayload, QualityProbeItem, QualityProbeResult } from './types';
 
 /**
  * 客户端 API 封装。401 时触发全局事件打开登录框，
@@ -144,6 +144,63 @@ export const api = {
   detail: (id: string, source: SourceConfig, signal?: AbortSignal) => {
     const sp = new URLSearchParams({ id, source: JSON.stringify(source) });
     return request<VideoDetail>(`/api/detail?${sp.toString()}`, { signal });
+  },
+
+  /**
+   * 批量画质探测（NDJSON 流式）：展开来源面板时逐条回调，先到的源先显示画质。
+   * 结果里的 height 缺失代表「测不出」（单码率 m3u8 / 直链 / 防盗链），不是失败。
+   *
+   * 传输层失败（请求没发出去 / 流中途断开）不再原样冒泡：调用方原先只能静默成
+   * 「未测到」，线上出问题时无法区分「网关拦了」「容器崩了」「探测本身失败」。
+   * 服务端开流即写一行心跳，收到过首字节说明请求确实进了应用，据此给出不同文案。
+   */
+  qualityProbeStream: async (
+    items: QualityProbeItem[],
+    onResult: (result: QualityProbeResult) => void,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    // MQTV 可选超过 50 个源。按服务端上限分批，避免后面的线路被静默截掉。
+    if (items.length > 50) {
+      for (let i = 0; i < items.length; i += 50) {
+        await api.qualityProbeStream(items.slice(i, i + 50), onResult, signal);
+      }
+      return;
+    }
+    let res: Response;
+    try {
+      res = await fetch('/api/quality?stream=1', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items }),
+        signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      throw new ApiError('探测请求没能送达服务器（网络或反向代理中断）', 0);
+    }
+    throwForAuthStatus(res);
+    if (!res.ok || !res.body) throw new ApiError(`请求失败 (${res.status})`, res.status);
+
+    let firstByte = false;
+    try {
+      await consumeNdjson<QualityProbeResult | { ping: true }>(res, (event) => {
+        // 心跳行不是结果：收到它就证明请求确实进了 Next，后面的失败才归因于探测本身
+        if ('ping' in event) {
+          firstByte = true;
+          return;
+        }
+        firstByte = true;
+        onResult(event);
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      throw new ApiError(
+        firstByte
+          ? '探测连接中途被断开（已收到部分结果，多为网关超时）'
+          : '探测请求被网关拦截（未收到任何响应）',
+        0
+      );
+    }
   },
 
   play: (episode: string, source: SourceConfig, signal?: AbortSignal) => request<{ url: string }>('/api/play', {

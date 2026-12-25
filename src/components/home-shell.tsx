@@ -1,10 +1,11 @@
 'use client';
 
 import Link from 'next/link';
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useGSAP } from '@gsap/react';
 import gsap from 'gsap';
 import { Icon, type IconName } from './icon';
+import { DevicePreferencesButton } from './device-preferences';
 import { HistoryPanel } from './history-panel';
 import { requestShowDownloadManager } from './download-manager';
 import { useAuth } from './auth';
@@ -26,6 +27,23 @@ export function HomeShell({ channel, onChannel, searching, search, children }: {
   search: ReactNode; children: ReactNode;
 }) {
   const { site } = useAuth();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const tools = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const dismiss = (event: Event) => {
+      if (!tools.current?.contains(event.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [menuOpen]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const { appearance, toggleAppearance } = useCinemaAppearance();
   const root = useRef<HTMLDivElement>(null);
@@ -61,10 +79,15 @@ export function HomeShell({ channel, onChannel, searching, search, children }: {
       <header className="cinema-topbar">
         <Link href="/" className="cinema-mobile-brand">{site.name}</Link>
         <div className="cinema-top-search">{search}</div>
-        <div className="cinema-tools">
-          <button onClick={() => setHistoryOpen(true)} aria-label="观看历史" title="观看历史"><Icon name="clock" /><span>历史</span></button>
-          <button onClick={requestShowDownloadManager} aria-label="下载管理" title="下载管理"><Icon name="download" /><span>下载</span></button>
-          <button onClick={toggleAppearance} aria-label={`切换为${appearance === 'dark' ? '浅色' : '深色'}主题`} title="切换首页主题"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m10 10 1.4 1.4M5.6 18.4 7 17m10-10 1.4-1.4" /><circle cx="12" cy="12" r="4" /></svg><span>主题</span></button>
+        <div className="cinema-tools" ref={tools}>
+          <DevicePreferencesButton showLabel onOpen={() => setMenuOpen(false)} />
+          <button className="cinema-menu-button" aria-label="更多操作" aria-expanded={menuOpen}
+            onClick={() => setMenuOpen(!menuOpen)}><Icon name={menuOpen ? 'close' : 'menu'} /></button>
+          <div className="cinema-menu" data-open={menuOpen} onClick={() => setMenuOpen(false)}>
+            <button onClick={() => setHistoryOpen(true)} aria-label="观看历史" title="观看历史"><Icon name="clock" /><span>历史</span></button>
+            <button onClick={requestShowDownloadManager} aria-label="下载管理" title="下载管理"><Icon name="download" /><span>下载</span></button>
+            <button onClick={toggleAppearance} aria-label={`切换为${appearance === 'dark' ? '浅色' : '深色'}主题`} title="切换首页主题"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m10 10 1.4 1.4M5.6 18.4 7 17m10-10 1.4-1.4" /><circle cx="12" cy="12" r="4" /></svg><span>主题</span></button>
+          </div>
         </div>
       </header>
       <main id="home-content" className="cinema-main" tabIndex={-1}>{children}</main>

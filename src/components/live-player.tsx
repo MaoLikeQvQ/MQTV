@@ -4,6 +4,9 @@ import { useEffect, useRef, useState } from 'react';
 import Artplayer from 'artplayer';
 import Hls, { type HlsConfig } from 'hls.js';
 import { Spinner } from './states';
+import { prefersTouchPointer } from '@/lib/touch-pointer';
+import { ART_DEFAULT_CONTROL_HIDE_MS, TOUCH_CONTROL_HIDE_MS } from '@/lib/control-hide';
+import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
 
 /**
  * 直播播放器：与点播 player-shell 完全独立。
@@ -50,9 +53,11 @@ interface LivePlayerProps {
   lineMessage?: string;
   onPrevChannel?: () => void;
   onNextChannel?: () => void;
+  /** 音量放大（Web Audio 增益链）：默认关闭，关闭时完全不接入音频链路 */
+  volumeBoost: boolean;
 }
 
-export function LivePlayer({ url, title, onPrevChannel, onNextChannel, onPlaybackStateChange, onTryAlternative, switchingLine, lineMessage }: LivePlayerProps) {
+export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoost, onPlaybackStateChange, onTryAlternative, switchingLine, lineMessage }: LivePlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const artRef = useRef<any>(null);
@@ -70,6 +75,11 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, onPlaybac
   const [osdTitle, setOsdTitle] = useState('');
   const osdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 音量放大句柄（换台销毁播放器时释放）；用 ref 才能在设置变化时被另一个 effect 操作 */
+  const volumeBoostRef = useRef<VolumeBoostHandle | null>(null);
+  // 创建实例的 effect 不依赖 volumeBoost（换台才重建），起播回调靠这个 ref 读最新设置
+  const volumeBoostSettingRef = useRef(volumeBoost);
+  volumeBoostSettingRef.current = volumeBoost;
 
   useEffect(() => {
     onPlaybackStateChange?.(error ? 'error' : loading ? 'loading' : 'playing');
@@ -307,6 +317,11 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, onPlaybac
         click: () => onNextChannel(),
       });
     }
+    // 触屏没有 hover，原生 3 秒自动隐藏会让直播控制栏（上一台/下一台）点不到
+    // （issue #937）：触屏常驻、由点按视频 toggle 收起；桌面行为不变
+    const touchPointer = prefersTouchPointer();
+    if (touchPointer) Artplayer.CONTROL_HIDE_TIME = TOUCH_CONTROL_HIDE_MS;
+
     const art = new Artplayer({
       container: containerRef.current,
       url,
@@ -357,6 +372,11 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, onPlaybac
       setShowPoster(false);
       failed = false;
       setError('');
+      // 音量放大：起播后（src 已就绪）才挂增益图。默认关闭时完全不接入；
+      // 跨域直连流会自动跳过，代理/hls.js 的 blob: 源可安全放大；失败一律原样播放。
+      if (volumeBoostSettingRef.current && !volumeBoostRef.current) {
+        volumeBoostRef.current = attachVolumeBoost(art.video);
+      }
     });
     art.on('video:error', () => {
       // mpegts 走自身 ERROR 事件；这里兜底其它未知错误
@@ -383,12 +403,30 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, onPlaybac
       clearTimeout(startTimer);
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
       cleanupEngines();
+      volumeBoostRef.current?.dispose();
+      volumeBoostRef.current = null;
       art.destroy();
       artRef.current = null;
+      // CONTROL_HIDE_TIME 是全局 static：恢复库默认值，避免影响后续挂载的其它播放器
+      if (touchPointer) Artplayer.CONTROL_HIDE_TIME = ART_DEFAULT_CONTROL_HIDE_MS;
       destroyed = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, retryNonce, onPrevChannel, onNextChannel]);
+
+  // —— 音量放大开关：播放中改设置即时生效，不必等重新起播 ——
+  // 关闭走「单位增益直通」而不是拆链：createMediaElementSource 之后元素输出只走
+  // 音频图，拆链会永久静音且无法恢复直连，所以只旁路增益与限幅。
+  useEffect(() => {
+    const video = artRef.current?.video as HTMLVideoElement | undefined;
+    if (!video) return;
+    if (volumeBoost) {
+      volumeBoostRef.current = attachVolumeBoost(video) ?? volumeBoostRef.current;
+      volumeBoostRef.current?.setBoost(true);
+    } else {
+      volumeBoostRef.current?.setBoost(false);
+    }
+  }, [volumeBoost]);
 
   return (
     <div className="relative w-full h-full">

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
-import { cmsListUrl, cmsRequestHeaders, filterAdultResults, filterRelevantResults, parseSearchList } from '@/lib/cms-parser';
+import { cmsListUrl, cmsRequestHeaders, filterAdultResults, filterRelevantResults, parseCmsJson, parseSearchList } from '@/lib/cms-parser';
 import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
 import { isCctvSource } from '@/lib/cctv-source';
 import { searchCctv } from '@/lib/cctv-spider';
@@ -105,7 +105,7 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
       signal: controller.signal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
+    return parseCmsJson(await res.text());
   };
 
   const run = async (): Promise<SourceSearchOutcome> => {

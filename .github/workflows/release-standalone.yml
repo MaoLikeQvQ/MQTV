@@ -1,0 +1,91 @@
+name: MQTV standalone
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: node scripts/check-release-files.mjs
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      # next.config.ts 只在 DOCKER_BUILD=1 时启用 output: 'standalone'
+      - name: 构建 standalone 产物
+        env:
+          DOCKER_BUILD: '1'
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: npm run build
+
+      - name: 组装可移植包目录
+        working-directory: .next/standalone
+        run: |
+          # standalone 只含 server.js 与按需 trace 的 node_modules，
+          # 静态资源与 public 需按 Dockerfile 的方式补进来
+          cp -r ../../public ./public
+          mkdir -p ./.next
+          cp -r ../static ./.next/static
+
+          # sharp 会把构建机的平台二进制（@img/sharp-linuxmusl-x64）带进产物，
+          # 不剔除的话这个包只能在 x64 上跑，失去跨架构的意义
+          rm -rf node_modules/sharp node_modules/@img
+
+          # 防止构建时复制的环境文件和站点配置进入产物。
+          rm -f .env .env.*
+          if [ -d data ] || [ -d .runtime ] || find . -name '.env*' | grep -q .; then
+            echo '::error::产物里仍有环境文件或运行数据，拒绝打包'
+            find . -name '.env*'
+            exit 1
+          fi
+
+          # 兜底校验：只要还有 .node，就说明有原生模块漏了，宁可失败也不要发一个坏包
+          if find . -name '*.node' | grep -q .; then
+            echo '::error::产物里仍有原生模块，跨架构不可用：'
+            find . -name '*.node'
+            exit 1
+          fi
+
+      - name: 冒烟测试
+        working-directory: .next/standalone
+        run: |
+          # 必须重定向输出：后台进程占着 stdout 会让这一步一直挂着不结束
+          CATALOG_AUTO_SYNC=0 DATA_DIR="$RUNNER_TEMP/mqtv-smoke" PORT=3000 HOSTNAME=127.0.0.1 node server.js > /tmp/standalone.log 2>&1 &
+          SERVER_PID=$!
+          for i in $(seq 1 30); do
+            sleep 1
+            if curl -fsS http://127.0.0.1:3000/api/status > /dev/null; then
+              echo "启动正常（${i}s）"
+              kill "$SERVER_PID"
+              exit 0
+            fi
+          done
+          echo '::error::standalone 包启动失败，不发布'
+          cat /tmp/standalone.log
+          kill "$SERVER_PID" 2> /dev/null || true
+          exit 1
+
+      - name: 打包
+        run: |
+          VER="$(node -p "require('./package.json').version")"
+          mkdir -p dist
+          tar -czf "dist/mqtv-${VER}-standalone.tar.gz" -C .next/standalone .
+          (cd dist && sha256sum mqtv-*.tar.gz > SHA256SUMS)
+          ls -lh dist
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: mqtv-standalone-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error

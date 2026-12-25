@@ -10,7 +10,7 @@ import {
 
 /**
  * TVBOX 配置 JSON 的解析层：把 `sites` / `lives` 归一化为本站的 SourceListPayload，
- * 使同一份订阅入口同时兼容 LibreTV-SourceList 与 TVBOX 两种格式。
+ * 使同一份订阅入口同时兼容 LibreTV-SourceList、TVBOX 配置与接口目录三种格式。
  *
  * 导入已支持的 HTTP 接口：
  * - 点播：type=1 的 JSON 接口（即 Apple CMS 采集站）；部分共享配置省略 type 或写成 0，
@@ -55,11 +55,19 @@ const SKIP_REASON_LABELS: Record<SubscriptionSkipReason, string> = {
   xml: 'XML 接口',
   unsearchable: '不支持搜索',
   nonM3uLive: '非 M3U 直播',
+  disabled: '已停用',
   invalidUrl: '地址不可用',
 };
 
 /** 固定展示顺序，避免同类统计在不同配置下提示文案抖动 */
-const SKIP_REASON_ORDER: SubscriptionSkipReason[] = ['spider', 'xml', 'unsearchable', 'nonM3uLive', 'invalidUrl'];
+const SKIP_REASON_ORDER: SubscriptionSkipReason[] = [
+  'spider',
+  'xml',
+  'unsearchable',
+  'nonM3uLive',
+  'disabled',
+  'invalidUrl',
+];
 
 interface SkipCounter {
   count: number;
@@ -206,13 +214,101 @@ export function isTvboxPayload(json: unknown): boolean {
   return Array.isArray(record.sites) || Array.isArray(record.lives);
 }
 
+/** 接口目录条目：裸数组里带 baseUrl 的对象（与 LibreTV 裸数组的 url 字段区分） */
+function isCatalogEntry(entry: unknown): boolean {
+  return !!entry && typeof entry === 'object' && !Array.isArray(entry) && 'baseUrl' in (entry as Record<string, unknown>);
+}
+
+/** 是否为接口目录：非空裸数组，且**每个**条目都带 baseUrl */
+export function isSourceCatalogPayload(json: unknown): boolean {
+  return Array.isArray(json) && json.length > 0 && json.every(isCatalogEntry);
+}
+
+/** 混用形态：部分条目带 baseUrl、部分不带 —— 交给调用方明确报错，而不是静默丢一半 */
+function isMixedCatalogPayload(json: unknown): boolean {
+  return Array.isArray(json) && json.some(isCatalogEntry) && !json.every(isCatalogEntry);
+}
+
 /**
- * 解析订阅 JSON：自动识别格式（先判 TVBOX，后判 LibreTV-SourceList）。
- * 两者均不匹配时由 parseSourceListPayload 抛出格式错误。
+ * 解析订阅 JSON：自动识别格式（TVBOX → 接口目录 → LibreTV-SourceList）。
+ * 三者均不匹配时由 parseSourceListPayload 抛出格式错误。
+ *
+ * 接口目录与 LibreTV 裸数组同为顶层数组，靠条目字段区分：
+ * 全部条目带 baseUrl 才按目录处理，**混用两种字段时直接报错**。
+ * 否则「一条带 baseUrl」会让其余 url 条目被静默丢弃，回退到 LibreTV 解析也救不了
+ * （那边读 url，丢的是 baseUrl 那批），两种都是无声的数据损失。
  */
 export function parseSubscriptionPayload(json: unknown): SourceListPayload {
   if (isTvboxPayload(json)) return parseTvboxPayload(json);
+  if (isSourceCatalogPayload(json)) return parseSourceCatalogPayload(json);
+  if (isMixedCatalogPayload(json)) {
+    throw new Error(
+      '订阅内容混用了 baseUrl 与 url 两种条目，请统一为一种格式（接口目录用 baseUrl，LibreTV 源列表用 url）'
+    );
+  }
   return { ...parseSourceListPayload(json), stats: emptyStats('libretv') };
+}
+
+/**
+ * 解析接口目录（source-catalog）：裸数组 `[{ name?, baseUrl, enabled? }]`，仅点播源。
+ *
+ * 与 TVBOX 配置一样「能导入多少算多少」，跳过与截断都计入 stats，
+ * 全部不可导入时才报错并带上原因明细——用户才知道是配置问题还是解析问题。
+ * `enabled` 缺省视为启用：目录里写 `enabled: true` 和不写是一个意思。
+ */
+export function parseSourceCatalogPayload(json: unknown): SourceListPayload {
+  const entries = Array.isArray(json) ? json : [];
+  const skipped: SkipCounter = { count: 0, byReason: {}, samples: [] };
+  const seen = new Set<string>();
+  const sources: SourceListPayload['sources'] = [];
+  let truncated = 0;
+
+  for (const raw of entries) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      markSkipped(skipped, 'invalidUrl');
+      continue;
+    }
+    const entry = raw as Record<string, unknown>;
+    const name = optionalString(entry.name);
+    // 发布者主动停用：不是异常，但仍要计数，否则「目录里 20 条只导入 12 条」无从解释
+    if (entry.enabled === false) {
+      markSkipped(skipped, 'disabled', name);
+      continue;
+    }
+    const url = normalizeUrl(entry.baseUrl, true);
+    if (!url) {
+      markSkipped(skipped, 'invalidUrl', name);
+      continue;
+    }
+    if (seen.has(url)) continue; // 重复条目静默跳过，与其余订阅格式一致
+    if (sources.length >= MAX_VOD_SOURCES) {
+      truncated += 1;
+      continue;
+    }
+    seen.add(url);
+    sources.push({ name: name || hostnameOf(url), url });
+  }
+
+  if (sources.length === 0) {
+    throw new Error(
+      skipped.count > 0
+        ? `配置中没有可导入的接口源：已跳过 ${skipped.count} 个条目（${describeReasons(skipped.byReason)}）`
+        : '配置中没有可用的接口源'
+    );
+  }
+
+  return {
+    // 裸数组没有列表名：留空由订阅侧用主机名兜底，比硬编一个「接口源列表」更诚实
+    sources,
+    liveSources: [],
+    stats: {
+      format: 'source-catalog',
+      skipped: skipped.count,
+      skippedByReason: skipped.byReason,
+      skippedSamples: skipped.samples.length > 0 ? skipped.samples : undefined,
+      truncated,
+    },
+  };
 }
 
 /** 解析 TVBOX 配置：sites / lives → 本站点播源与直播源，附带跳过与截断统计 */

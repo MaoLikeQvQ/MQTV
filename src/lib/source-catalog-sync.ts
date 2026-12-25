@@ -10,6 +10,10 @@ import { describeParseStats, parseSubscriptionJson, parseSubscriptionPayload, wi
 import type { SourceListPayload, SubscriptionParseStats } from './types';
 import { DEFAULT_SITE } from './site-config-types';
 import { parseSiteConfig } from './site-config-validation';
+import { ConfigError, MAX_CONFIG_BYTES, readSiteConfig, saveSiteConfig } from './site-config';
+import { fetchSubscription } from './source-list-handler';
+import { nextSubscriptionRefresh, subscriptionSnapshot } from './managed-subscription';
+import { readTextWithLimit } from './upstream-limits';
 
 export function catalogDataPath(name: string): string {
   return sourceDataPath(name);
@@ -33,8 +37,7 @@ interface Result {
 async function fetchFeed(url: string): Promise<SourceListPayload> {
   const response = await fetchUpstream(url, { timeoutMs: 8000, headers: { Accept: 'application/json' } });
   if (!response.ok) throw new Error(`订阅地址返回 HTTP ${response.status}`);
-  const text = await response.text();
-  if (Buffer.byteLength(text) > 3 * 1024 * 1024) throw new Error('订阅内容超过 3 MiB');
+  const text = await readTextWithLimit(response, 3 * 1024 * 1024, '订阅内容');
   const parsed = parseSubscriptionPayload(parseSubscriptionJson(text));
   const sources = [];
   for (const source of parsed.sources) {
@@ -131,10 +134,56 @@ export async function checkCatalogSchedule(now = Date.now()) {
   } finally { running = false; }
 }
 
+let refreshingSubscriptions = false;
+
+/** 普通订阅使用管理员保存的独立周期。未保存的环境预置不自动落盘。 */
+export async function checkSubscriptionSchedule(now = Date.now()) {
+  if (refreshingSubscriptions) return;
+  refreshingSubscriptions = true;
+  try {
+    const config = await readSiteConfig();
+    if (!config.revision) return;
+    const due = config.subscriptions.filter((sub) => {
+      const next = nextSubscriptionRefresh(sub);
+      return next !== undefined && next <= now;
+    }).slice(0, 5);
+    if (!due.length) return;
+
+    // 单轮最多五条、同时两条。逐条验证快照，异常订阅不阻塞其他订阅刷新。
+    for (let index = 0; index < due.length; index += 2) {
+      const batch = due.slice(index, index + 2);
+      const payloads = await Promise.allSettled(batch.map((sub) => fetchSubscription(sub.url)));
+      for (const [i, sub] of batch.entries()) {
+        const result = payloads[i];
+        const position = config.subscriptions.indexOf(sub);
+        try {
+          if (result.status === 'rejected') throw result.reason;
+          config.subscriptions[position] = subscriptionSnapshot(sub, result.value, now);
+          parseSiteConfig(config);
+          if (Buffer.byteLength(JSON.stringify(config, null, 2)) > MAX_CONFIG_BYTES) throw new Error('配置内容过大');
+        } catch {
+          config.subscriptions[position] = { ...sub, failedAt: now, failStreak: (sub.failStreak ?? 0) + 1 };
+        }
+      }
+    }
+    // 拉取期间如有管理员保存，旧修订的任务必须让位，下一轮重新判断。
+    await saveSiteConfig(config);
+  } catch (error) {
+    if (error instanceof ConfigError && error.status === 409) return;
+    console.error('[MQTV] 订阅自动刷新失败，请检查网站配置与服务器数据目录');
+  } finally {
+    refreshingSubscriptions = false;
+  }
+}
+
 export function startCatalogScheduler() {
   if (timer) return;
   console.info(`[LibreTV] 资源目录每四天北京时间 05:00 刷新，下次 ${new Date(nextCatalogSlot(Date.now())).toISOString()}`);
-  void checkCatalogSchedule();
-  timer = setInterval(() => { void checkCatalogSchedule(); }, 60_000);
+  function tick() {
+    void checkCatalogSchedule();
+    void checkSubscriptionSchedule();
+  }
+  tick();
+  timer = setInterval(tick, 60_000);
   timer.unref();
 }

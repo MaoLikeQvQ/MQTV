@@ -1,4 +1,4 @@
-import { parseDetail, parseSearchList } from './cms-parser';
+import { parseCmsJson, parseDetail, parseSearchList } from './cms-parser';
 import { fetchUpstream, getCache, setCache } from './fetch-utils';
 import { checkUpstreamAllowed } from './ssrf';
 import { drpyModule, SPIDER_EPISODE_PREFIX } from './spider-source';
@@ -46,13 +46,22 @@ async function call(source: SourceConfig, params: Record<string, string>, signal
   }
   for (const [key, value] of Object.entries(params)) endpoint.searchParams.set(key, value);
   try {
-    // Do not follow a private worker redirect: this exception must never extend to another host.
-    const res = await fetchUpstream(endpoint.href, {
-      timeoutMs: 10000, headers, signal,
-      ...(source.type === 'drpy' ? { safeRedirects: false, redirect: 'error' as const } : {}),
-    });
+    // 仅部署者固定的托管服务可走内网。禁止重定向，以免向其他地址转发管理密钥。
+    // 公开 T4 及下方的媒体地址仍走完整的上游校验。
+    let res: Response;
+    if (source.type === 'drpy') {
+      const timeout = AbortSignal.timeout(10000);
+      res = await fetch(endpoint.href, {
+        headers,
+        redirect: 'error',
+        cache: 'no-store',
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+    } else {
+      res = await fetchUpstream(endpoint.href, { timeoutMs: 10000, headers, signal });
+    }
     if (!res.ok) throw new Error(`Spider HTTP ${res.status}`);
-    const data: unknown = await res.json();
+    const data = parseCmsJson(await res.text());
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Spider 响应格式无效');
     return data as Record<string, unknown>;
   } catch (error) {

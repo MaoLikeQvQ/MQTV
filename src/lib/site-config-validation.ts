@@ -50,6 +50,13 @@ function timestamp(value: unknown): number {
   return Number(value);
 }
 
+function refreshDays(value: unknown): number {
+  if (!Number.isInteger(value) || Number(value) < 1 || Number(value) > 365) {
+    throw new ConfigError('订阅刷新周期必须是 1 到 365 之间的整数');
+  }
+  return Number(value);
+}
+
 /** 按白名单重建配置，密钥等未知字段不会落盘或通过状态接口下发。 */
 export function parseSiteConfig(value: unknown): SiteConfig {
   const raw = object(value);
@@ -89,6 +96,9 @@ export function parseSiteConfig(value: unknown): SiteConfig {
       ...(v.epg ? { epg: url(v.epg, '节目单地址') } : {}),
     })) } : {}),
     ...(s.syncedAt !== undefined ? { syncedAt: timestamp(s.syncedAt) } : {}),
+    ...(s.refreshDays !== undefined ? { refreshDays: refreshDays(s.refreshDays) } : {}),
+    ...(s.failedAt !== undefined ? { failedAt: timestamp(s.failedAt) } : {}),
+    ...(s.failStreak !== undefined ? { failStreak: timestamp(s.failStreak) } : {}),
   }));
   for (const list of [sources, liveSources]) {
     if (new Set(list.map((s) => s.key)).size !== list.length) throw new ConfigError('同类源标识不能重复');

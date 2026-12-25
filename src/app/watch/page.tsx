@@ -16,6 +16,19 @@ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) =
   ),
 });
 import { EmptyState, LoadingState, Spinner } from '@/components/states';
+import { SwitchSourceModal } from '@/components/switch-source';
+import { SkipMarkPanel } from '@/components/skip-mark-panel';
+import {
+  endingTailSeconds,
+  skipMarkKey,
+  validateSegment,
+  withEndingTail,
+  type SkipSegment,
+} from '@/lib/skip-marks';
+import type { PlayerSkipApi } from '@/components/player-shell';
+import { useToast } from '@/components/toast';
+import { qualityKey, qualityLabel, isQualityEntryFresh } from '@/lib/quality';
+import { DevicePreferencesButton } from '@/components/device-preferences';
 import { enqueueDownload } from '@/components/download-manager';
 import { Icon } from '@/components/icon';
 import { useCinemaAppearance } from '@/components/cinema-appearance';
@@ -30,7 +43,7 @@ import {
   upsertHistory,
   db,
 } from '@/lib/db';
-import { buildWatchUrl, cn, formatVideoDescription } from '@/lib/utils';
+import { buildWatchUrl, cn, formatTime, formatVideoDescription } from '@/lib/utils';
 import { SPIDER_EPISODE_PREFIX } from '@/lib/spider-source';
 import { mergePlaybackLines, playbackLinesKey } from '@/lib/playback-lines';
 import type { SearchResultItem, SourceConfig } from '@/lib/types';
@@ -54,6 +67,7 @@ function WatchContent() {
   const queryClient = useQueryClient();
   const store = useAppStore();
   const { verified, site } = useAuth();
+  const { toast } = useToast();
   const { appearance, toggleAppearance } = useCinemaAppearance();
 
   const sourceKey = searchParams.get('source') || '';
@@ -65,6 +79,44 @@ function WatchContent() {
   const [reversed, setReversed] = useState(false);
   const year = searchParams.get('year') || '';
   const autoSelect = searchParams.get('auto') === '1';
+
+  const [switchOpen, setSwitchOpen] = useState(false);
+  const [skipPanelOpen, setSkipPanelOpen] = useState(false);
+  // 播放器对外暴露的精确时间读取接口（「记录当前」用），随播放器卸载置空
+  const playerApiRef = useRef<PlayerSkipApi | null>(null);
+  // Spider 解析下一集期间播放器会卸载，倍速由播放页保留到新实例就绪。
+  const playbackRateRef = useRef(1);
+  // 播放框：小屏「跳过标记」抽屉要按它的底边算剩余高度，避免压住画面
+  const playerFrameRef = useRef<HTMLDivElement | null>(null);
+  const [sheetMaxHeight, setSheetMaxHeight] = useState<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (!skipPanelOpen) return;
+    const measure = () => {
+      // 桌面端抽屉贴右侧、整屏高，不受播放器位置影响
+      if (window.matchMedia('(min-width: 1024px)').matches) {
+        setSheetMaxHeight(undefined);
+        return;
+      }
+      const box = playerFrameRef.current?.getBoundingClientRect();
+      if (!box) {
+        setSheetMaxHeight(undefined);
+        return;
+      }
+      const viewport = window.visualViewport?.height ?? window.innerHeight;
+      const room = viewport - box.bottom - 12;
+      // 不超过视口 60%；矮窗下最多压到 160px，再小就没法用了
+      setSheetMaxHeight(Math.round(Math.max(160, Math.min(viewport * 0.6, room))));
+    };
+    measure();
+    // 只在打开与尺寸变化时测：跟着滚动实时改高度会让抽屉边滚边长，很晃
+    window.addEventListener('resize', measure);
+    window.visualViewport?.addEventListener('resize', measure);
+    return () => {
+      window.removeEventListener('resize', measure);
+      window.visualViewport?.removeEventListener('resize', measure);
+    };
+  }, [skipPanelOpen]);
 
   const source = resolveSource(store, sourceKey, {
     url: searchParams.get('sourceUrl') || undefined,
@@ -92,9 +144,9 @@ function WatchContent() {
     });
   }, [store.customAPIs, store.envSources, store.selectedKeys, store.sourceHealth, store.subscriptions]);
   const linesKey = playbackLinesKey(videoTitle, year, store.selectedKeys, store.yellowFilter);
-  const initialLine: SearchResultItem[] = source && vodId ? [{
+  const initialLine = useMemo<SearchResultItem[]>(() => source?.url && vodId ? [{
     sourceKey, vodId, sourceName: source.name, sourceUrl: source.url, sourceType: source.type, name: videoTitle, year: year || undefined,
-  }] : [];
+  }] : [], [sourceKey, vodId, source?.url, source?.name, source?.type, videoTitle, year]);
   const linesQuery = useQuery({
     queryKey: linesKey,
     queryFn: async ({ signal }) => {
@@ -140,11 +192,16 @@ function WatchContent() {
   const detailLoading = autoSelect ? autoQuery.isFetching || !autoQuery.isError : detailQuery.isLoading;
   const detailError = autoSelect ? autoQuery.isError : detailQuery.isError;
 
-  function selectLine(item: SearchResultItem) {
+  function openSwitchPanel() {
+    setSkipPanelOpen(false);
+    setSwitchOpen(true);
+  }
+
+  function selectLine(item: SearchResultItem, index = currentIndex) {
     const candidate = resolveSource({ customAPIs: store.customAPIs, envSources: store.envSources }, item.sourceKey, { url: item.sourceUrl, name: item.sourceName, type: item.sourceType });
     if (!candidate) return;
     const target = new URL(buildWatchUrl({
-      sourceKey: item.sourceKey, vodId: item.vodId, index: currentIndex,
+      sourceKey: item.sourceKey, vodId: item.vodId, index,
       title: videoTitle, sourceUrl: candidate.url, sourceType: candidate.type, detail: candidate.detail,
     }), window.location.origin);
     if (year) target.searchParams.set('year', year);
@@ -173,6 +230,21 @@ function WatchContent() {
     if (episodes.length > 0) return Math.min(Math.max(indexParam, 0), episodes.length - 1);
     return indexParam;
   }, [episodes, indexParam]);
+
+  // 跳过片段按剧名记忆：换集不变，换源到同名资源也能命中。
+  // 标题缺失（直连链接）时退回 source:vodId，至少保证本源本片可用。
+  const skipMarkFallback = `${sourceKey}:${vodId || currentUrl}`;
+  const markKey = useMemo(
+    () => skipMarkKey(videoTitle, skipMarkFallback),
+    [videoTitle, skipMarkFallback]
+  );
+  const skipMark = store.skipMarks[markKey];
+  const markedCount = skipMark?.segments.length ?? 0;
+
+  // 中段两步态的起点：页面层持有，面板按钮与 Shift+S/E 共用同一份状态
+  const [pendingStart, setPendingStart] = useState<number | null>(null);
+  // 换集清空中段两步态：起点属于上一集，不能和新集的位置拼成区间
+  useEffect(() => setPendingStart(null), [sourceKey, vodId, currentIndex]);
 
   const goEpisode = useCallback(
     (index: number) => {
@@ -230,7 +302,7 @@ function WatchContent() {
   const autoNextTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     if (autoNextTimer.current) clearTimeout(autoNextTimer.current);
-  }, []);
+  }, [sourceKey, vodId, currentIndex]);
 
   const handleEnded = useCallback(() => {
     if (vodId) clearProgress(sourceKey, vodId, currentIndex).catch(() => {});
@@ -239,10 +311,40 @@ function WatchContent() {
     }
   }, [store.autoplayNext, currentIndex, episodes.length, goEpisode, sourceKey, vodId]);
 
+  // 快捷键（Shift+I/O/S/E）记录片段：校验后写入
+  const handleRecordSegment = useCallback(
+    (raw: SkipSegment) => {
+      const duration = playerApiRef.current?.getDuration() ?? 0;
+      const existing = useAppStore.getState().skipMarks[markKey]?.segments ?? [];
+      // 与面板同一套规则：片尾写入前先换算成「距结尾多长」，跨集才能各自倒算起点
+      const segment = withEndingTail(raw, duration);
+      const error = validateSegment(segment, duration, existing);
+      if (error) {
+        toast(error, 'error');
+        return;
+      }
+      useAppStore.getState().setSkipMark(markKey, [...existing, segment]);
+      const label =
+        segment.type === 'opening' ? '片头结束' : segment.type === 'ending' ? '片尾开始' : '中段片段';
+      const tail = endingTailSeconds(segment);
+      // 中段命中时的表现取决于全局「自动跳过片段」，记完就说清楚，避免"标了却没反应"
+      const hint =
+        segment.type === 'middle'
+          ? useAppStore.getState().autoSkipSegments
+            ? '，命中时将自动跳过'
+            : '，命中时显示跳过按钮'
+          : segment.type === 'ending' && tail !== null
+            ? `，最后 ${formatTime(tail)} 会被跳过（各集按本集时长倒算起点）`
+            : '';
+      toast(`已记录${label}${hint}`, 'success');
+    },
+    [markKey, toast]
+  );
+
   // Alt+←/→ 集数切换快捷键
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (!e.altKey) return;
+      if (!e.altKey || switchOpen) return;
       if (e.key === 'ArrowLeft' && currentIndex > 0) {
         e.preventDefault();
         goEpisode(currentIndex - 1);
@@ -253,7 +355,7 @@ function WatchContent() {
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [currentIndex, episodes.length, goEpisode]);
+  }, [currentIndex, episodes.length, goEpisode, switchOpen]);
 
   const orderedEpisodes = reversed ? [...episodes].map((_, i) => episodes.length - 1 - i) : episodes.map((_, i) => i);
 
@@ -290,11 +392,13 @@ function WatchContent() {
           </Link>
           <div className="watch-top-context"><span>正在观看</span><strong>{videoTitle}</strong></div>
           <div className="watch-top-tools">
+            <DevicePreferencesButton className="watch-theme-button" onOpen={() => setSkipPanelOpen(false)} />
             <button className="watch-theme-button" onClick={toggleAppearance} aria-label={`切换为${appearance === 'dark' ? '浅色' : '深色'}主题`} title="切换主题">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m10 10 1.4 1.4M5.6 18.4 7 17m10-10 1.4-1.4" /><circle cx="12" cy="12" r="4" /></svg>
             </button>
             <button
               className="watch-download"
+              aria-label="下载本集"
               disabled={!currentUrl}
               onClick={() => {
                 if (!currentUrl) return;
@@ -317,13 +421,22 @@ function WatchContent() {
       <main className="watch-main">
         <HomeReveal className="watch-layout" identity={videoTitle}>
           <div className="watch-stage" data-reveal>
-            <div className="watch-player">
+            <div ref={playerFrameRef} className="watch-player">
               {currentUrl ? (
                 <PlayerShell
                   url={currentUrl}
                   title={videoTitle}
                   adFilter={store.adFilter}
                   autoplayNext={store.autoplayNext}
+                  skipMark={skipMark}
+                  autoSkipSegments={store.autoSkipSegments}
+                  volumeBoost={store.volumeBoost}
+                  miniProgressBar={store.miniProgressBar}
+                  playbackRateRef={playbackRateRef}
+                  pendingStart={pendingStart}
+                  onPendingStart={setPendingStart}
+                  onPlayerApi={(api) => { playerApiRef.current = api; }}
+                  onRecordSegment={handleRecordSegment}
                   episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
                   nextUrl={!needsResolution && currentIndex + 1 < episodes.length ? episodes[currentIndex + 1] : undefined}
                   nextEpisodeKey={currentIndex + 1 < episodes.length ? `${sourceKey}:${vodId}:${currentIndex + 1}` : undefined}
@@ -331,6 +444,18 @@ function WatchContent() {
                   onTimeUpdate={handleProgress}
                   onPause={handleProgress}
                   onEnded={handleEnded}
+                  onRequestSwitchSource={lines.length > 1 ? openSwitchPanel : undefined}
+                  hasPrevEpisode={currentIndex > 0}
+                  hasNextEpisode={episodes.length > 0 && currentIndex < episodes.length - 1}
+                  onPrevEpisode={() => goEpisode(currentIndex - 1)}
+                  onNextEpisode={() => goEpisode(currentIndex + 1)}
+                  onQuality={(height) => {
+                    // 播放实测是最权威的画质来源，回写后搜索列表里该「源 + 影片」直接显示
+                    if (!sourceKey || !vodId) return;
+                    useAppStore.getState().setQuality({
+                      [qualityKey(sourceKey, vodId)]: { height, from: 'play', timestamp: Date.now() },
+                    });
+                  }}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
@@ -362,6 +487,22 @@ function WatchContent() {
               >
                 下一集 <span aria-hidden="true">→</span>
               </button>
+              <button
+                className={cn('btn-ghost btn-sm', skipPanelOpen && 'bg-chip text-content')}
+                aria-expanded={skipPanelOpen}
+                aria-haspopup="dialog"
+                onClick={() => setSkipPanelOpen((v) => !v)}
+                title={
+                  markedCount > 0
+                    ? `本剧已标记 ${markedCount} 段${skipMark?.enabled === false ? '（本剧跳过已关闭）' : ''}`
+                    : '标记片头 / 中段 / 片尾，供本剧各集自动跳过'
+                }
+              >
+                跳过标记{markedCount > 0 ? ` (${markedCount})` : ''}
+                {markedCount > 0 && skipMark?.enabled === false && (
+                  <span className="ml-1 inline-block size-1.5 rounded-full bg-faint" aria-label="本剧跳过已关闭" />
+                )}
+              </button>
             </div>
             <section className="watch-film-info" aria-label="影片信息">
               <p className="cinema-eyebrow">{site.name} · 正在观看</p>
@@ -379,18 +520,36 @@ function WatchContent() {
           {/* 线路与剧集侧栏 */}
           <aside className="watch-side" data-reveal>
             <section aria-label="播放线路" className="watch-lines-section">
-              <div className="watch-section-title"><h2>播放线路</h2><span>{lines.length} 条线路</span></div>
+              <div className="watch-section-title">
+                <h2>播放线路</h2>
+                <span className="mr-auto">{lines.length} 条线路</span>
+                {lines.length > 0 && (
+                  <button
+                    type="button"
+                    className="text-xs text-accent"
+                    aria-haspopup="dialog"
+                    onClick={openSwitchPanel}
+                  >线路测速</button>
+                )}
+              </div>
               <p className="watch-line-hint">{autoSelect ? '为你选择可用线路' : `当前：${source.name}`}</p>
               <div className="watch-lines">
                 {lines.map((line) => {
                   const active = line.sourceKey === sourceKey && line.vodId === vodId && !autoSelect;
+                  const entry = store.qualityMap[qualityKey(line.sourceKey, line.vodId)];
+                  const quality = entry && isQualityEntryFresh(entry) ? qualityLabel(entry.height) : undefined;
                   return <button
                     key={JSON.stringify([line.sourceKey, line.vodId])}
                     className="watch-line"
                     aria-pressed={active}
                     onClick={() => selectLine(line)}
                     title={line.sourceName}
-                  ><span className="watch-line-dot" aria-hidden="true" /><span className="truncate">{line.sourceName}</span>{active && <Icon name="check" className="w-3.5 h-3.5 shrink-0" />}</button>;
+                  >
+                    <span className="watch-line-dot" aria-hidden="true" />
+                    <span className="truncate">{line.sourceName}</span>
+                    {quality && <span className="shrink-0 text-[10px] tabular-nums">{quality}</span>}
+                    {active && <Icon name="check" className="w-3.5 h-3.5 shrink-0" />}
+                  </button>;
                 })}
               </div>
               {autoSelect && <p role="status" className="text-xs text-faint mt-2">{autoQuery.isError ? '自动选线失败，请选择线路或重试' : '正在选择可用线路…'}</p>}
@@ -436,10 +595,40 @@ function WatchContent() {
                 ))}
               </div>
             )}
-            <details className="watch-shortcuts"><summary>播放快捷键 <Icon name="chevronDown" className="w-3.5 h-3.5" /></summary><p>空格：播放 / 暂停<br />← / →：快退 / 快进 5 秒<br />F：全屏 · Alt + ← / →：切换集数</p></details>
+            <details className="watch-shortcuts"><summary>播放快捷键 <Icon name="chevronDown" className="w-3.5 h-3.5" /></summary><p>空格：播放 / 暂停<br />← / →：快退 / 快进 5 秒<br />F：全屏 · Alt + ← / →：切换集数<br />Shift + I / O：标记片头 / 片尾<br />Shift + S / E：标记中段起点 / 终点</p></details>
           </aside>
         </HomeReveal>
       </main>
+      <SkipMarkPanel
+        open={skipPanelOpen}
+        onClose={() => setSkipPanelOpen(false)}
+        markKey={markKey}
+        pendingStart={pendingStart}
+        onPendingStart={setPendingStart}
+        mobileMaxHeight={sheetMaxHeight}
+        getPlayerClock={() => {
+          const api = playerApiRef.current;
+          if (!api) return null;
+          return {
+            currentTime: api.getCurrentTime(),
+            duration: api.getDuration(),
+            seek: (s) => api.seek(s),
+            pause: () => api.pause(),
+            isPaused: () => api.isPaused(),
+          };
+        }}
+      />
+      {switchOpen && (
+        <SwitchSourceModal
+          currentTitle={videoTitle}
+          currentSourceKey={sourceKey}
+          currentVodId={vodId}
+          currentIndex={currentIndex}
+          lines={lines}
+          onSelect={selectLine}
+          onClose={() => setSwitchOpen(false)}
+        />
+      )}
       <footer className="watch-footer"><Link href="/">返回首页</Link><span>{site.name} · 发现你的下一部好片</span></footer>
     </div>
   );
