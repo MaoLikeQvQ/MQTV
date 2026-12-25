@@ -11,11 +11,11 @@ bash scripts/deploy-docker.sh             # 服务器 18080 → 容器 8080
 bash scripts/deploy-docker.sh 19080       # 指定其他服务器端口
 ```
 
-需要 Docker Engine、支持 `up --wait --wait-timeout` 的 Compose v2 和 Bash，不需要宿主机 Node/Python。脚本使用 `docker-compose.yml` 与 `docker-compose.build.yml` 构建当前源码；不依赖 GHCR 已发布镜像，首次引擎构建仍需访问 GitHub。
+需要 Docker Engine、支持 `up --wait --wait-timeout` 的 Compose v2 和 Bash，不需要宿主机 Node/Python。脚本使用 `docker-compose.yml` 与 `docker-compose.build.yml` 构建当前源码；首次构建启用的 drpy 引擎时，需要从 GHCR 拉取固定摘要的历史镜像并提取 JS 和 WASM 文件，详见[引擎构建说明](drpy-integration.md)。
 
 首次自动生成 `.env`、三个不同的随机密钥，并开启 drpy；已存在的 `.env` 不会被模板覆盖，指定端口时只更新 `HOST_PORT`。默认 `HOST_BIND=0.0.0.0`、`HOST_PORT=18080`。可通过编辑 `.env` 改为其他端口或仅监听 `127.0.0.1`。后台登录直接访问 `/admin`，密钥从服务器 `.env` 的 `ADMIN_KEY` 获取。空密钥、Docker 不可用或健康等待失败均返回非零退出码。
 
-该脚本不会读取或更新自动部署的 `.env.release`，不执行自动镜像回退。源码构建与下文固定镜像部署是两种部署方式；使用源码方式时后续继续运行本脚本，使用 Actions 时继续按下文管理 `.env.release`。
+需要更新源码部署时，取得新版本代码后在原部署目录再次执行脚本。该脚本不会读取或更新自动部署的 `.env.release`，不执行自动镜像回退。源码构建与下文固定镜像部署是两种部署方式；使用源码方式时后续继续运行本脚本，使用 Actions 时继续按下文管理 `.env.release`。
 
 默认持久卷为 `mqtv-data`。迁移前确认 `MQTV_DATA_VOLUME` 指向原卷，首次部署的空卷需由管理员导入源配置。数据卷不随重建删除，解析端口不发布到服务器；所选服务器端口若被占用，Docker 报错且脚本报告失败，不终止占用它的其他服务。需要公网访问时在服务器防火墙及云安全组放行对应 TCP 端口，脚本不操作防火墙。
 
@@ -25,6 +25,33 @@ bash scripts/deploy-docker.sh 19080       # 指定其他服务器端口
 docker compose -f docker-compose.yml -f docker-compose.build.yml ps
 docker compose -f docker-compose.yml -f docker-compose.build.yml logs --tail=100
 ```
+
+## 使用发布镜像
+
+已有仓库文件时，使用 [docker-compose.prod.yml](../docker-compose.prod.yml) 可直接拉取主站和引擎镜像，当前发布平台为 `linux/amd64`。使用该方式时，先根据[配置模板](../.env.example)准备 `.env`，已有文件请保留。填写独立的 `ADMIN_KEY` 和 `PROXY_SECRET`。启用引擎还需配置 `DRPY_ENABLED=1`、`DRPY_API_KEY` 和 `COMPOSE_PROFILES=drpy`。
+
+```bash
+docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml up -d --no-build --wait --wait-timeout 120
+```
+
+默认镜像为 `ghcr.io/maolikeqvq/mqtv:latest` 和 `ghcr.io/maolikeqvq/mqtv-drpy:latest`。自动部署使用固定镜像摘要，已使用自动部署的服务器请按[更新与回退](#更新健康检查与回退)操作。
+
+## 免 Docker 运行
+
+在仓库 Actions 中手动运行 [MQTV standalone](../.github/workflows/release-standalone.yml)。从该次运行的 Artifacts 下载并解压产物，得到压缩包及 `SHA256SUMS`。工作流不会创建 GitHub Release。
+
+使用 Node.js 22 或 24。先在服务环境中设置 `ADMIN_KEY`、`PROXY_SECRET`，在包含校验文件和单个压缩包的目录执行以下命令。请在校验通过后再继续解压。
+
+```bash
+sha256sum -c SHA256SUMS
+mkdir -p mqtv mqtv-data
+tar -xzf mqtv-*-standalone.tar.gz -C mqtv
+cd mqtv
+DATA_DIR="$PWD/../mqtv-data" PORT=8080 node server.js
+```
+
+检查 `http://localhost:8080/api/health` 和 `/admin`。升级时保留密钥与独立的数据目录。此包只含主站及其运行依赖，需要 drpy 时请[单独运行引擎](drpy-integration.md)。如需直接运行源码，请看[本地开发与测试](development.md)。
 
 ## 触发规则
 
@@ -140,6 +167,6 @@ docker compose --env-file .env --env-file .env.release ps
 
 ## 验证边界
 
-`node --test scripts/deploy-docker-check.mjs` 验证源码一键部署的首次密钥生成、环境文件权限、重复部署、端口修改、禁用引擎、无效端口及失败保留行为，使用模拟 Docker，不运行真实容器。Compose 的生产镜像和源码构建两种配置均可解析，默认 `18080:8080` 及自定义 `19080:8080` 已检查。当前本机 Docker daemon 未运行，尚未验证真实镜像构建、容器启动或服务器端口连通性。
+`node --test scripts/deploy-docker-check.mjs` 验证源码一键部署的首次密钥生成、环境文件权限、重复部署、端口修改、禁用引擎、无效端口及失败保留行为，使用模拟 Docker，不运行真实容器。实际部署后请检查容器健康状态，访问前台和 `/api/health`，并从 `/admin` 确认数据卷中的原有配置仍然存在。
 
 `node --test scripts/deploy-check.mjs` 用模拟 Docker/锁验证部署顺序、失败回退、首次失败、配置失败、profile 选择与环境文件保留。它不连接服务器，不推送镜像，也不能证明 GitHub 包权限、SSH 网络、真实 Docker 健康检查或现有数据卷迁移成功。发布 job 的容器检查只在实际 GitHub Actions 运行时执行；不能把本地脚本测试算作容器验证。首次实际 Actions 运行与服务器更新成功后，才算部署链路验证完成。

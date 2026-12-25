@@ -18,10 +18,10 @@ npm run build
 npm run start:drpy
 ```
 
-本机已有 Node 22 时，可在启动前设置：
+主站使用其他版本时，把下方示例路径替换为本机的 Node 22 可执行文件路径。
 
 ```sh
-export DRPY_NODE_BIN=/Users/maolike/.nvm/versions/node/v22.17.1/bin/node
+export DRPY_NODE_BIN=/path/to/node22/bin/node
 npm run start:drpy
 ```
 
@@ -76,7 +76,7 @@ bash scripts/deploy-docker.sh
 
 2026-10-09，在本机 Node 22.17.1 实际加载固定版本 drpyS core；未授权 `/health` 返回 401，授权请求返回引擎与模块列表。
 
-主站隔离生产实例中，默认目录下发了 66 个点播源、23 个直播源。「央视公开点播（drpy）」搜索「新闻联播」返回 100 条结果且无失败；详情返回不透明剧集引用，`/api/play` 经引擎 lazy 解析并确认 HLS 媒体内容，返回公开 HLS 地址。
+在配置了私有测试目录的主站隔离实例中，当时下发了 66 个点播源、23 个直播源。「央视公开点播（drpy）」搜索「新闻联播」返回 100 条结果且无失败；详情返回不透明剧集引用，`/api/play` 经引擎 lazy 解析并确认 HLS 媒体内容，返回公开 HLS 地址。
 
 浏览器通过首页搜索结果进入播放页，实际显示节目画面和「央视公开点播（drpy）」线路。两次读取的视频进度为 28.93979 秒、112.355677 秒，解码帧数从 727 增至 2812，readyState 为 4，没有 video.error；样例尺寸 480×270、时长 1801.88 秒。截图：`output/playwright/drpy-engine-playback.png`。
 
