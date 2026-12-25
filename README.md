@@ -100,6 +100,17 @@ bash scripts/deploy-docker.sh
 | 接入解析服务 | [托管 drpyS 引擎](docs/drpy-integration.md) · [央视公开点播验证记录](docs/cctv-source-verification.md) |
 | 参与开发 | [本地开发与测试](docs/development.md) · [模块地图与联调指南](AGENTS.md) |
 
+## ⭐ Star History
+
+<p align="center">
+  <a href="https://www.star-history.com/?repos=MaoLikeQvQ%2FMQTV&amp;type=date&amp;legend=top-left">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=MaoLikeQvQ/MQTV&amp;type=date&amp;legend=top-left&amp;theme=dark" />
+      <img src="https://api.star-history.com/chart?repos=MaoLikeQvQ/MQTV&amp;type=date&amp;legend=top-left" alt="查看 MQTV 的 GitHub Star 增长趋势" />
+    </picture>
+  </a>
+</p>
+
 ## ❤️ 特别鸣谢
 
 感谢 [LibreSpark/LibreTV](https://github.com/LibreSpark/LibreTV) 的原作者和每一位贡献者。从输入片名、汇总多个来源的搜索结果，到点开影片、切换直播频道，MQTV 的这些功能都建立在 LibreTV 的开源代码之上。
