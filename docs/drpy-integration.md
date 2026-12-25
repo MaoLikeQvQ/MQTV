@@ -27,7 +27,7 @@ npm run start:drpy
 
 联合启动命令先启动引擎、检查健康状态，再启动主站，并统一处理退出。默认引擎监听 `127.0.0.1:5757`，主站监听 `8080`；主站端口可通过 `PORT` 设置。没有指定 `DRPY_API_KEY` 时，联合启动会生成仅供这次运行使用的随机密钥，传给两个进程，不写入源配置或浏览器。
 
-安装器需要 `curl`，下载固定提交的预构建 core 与 SQLite WASM，有界分段下载并验证完整文件 SHA-256，放入忽略的 `.runtime/drpy`。已有正确文件时不会重新下载。核心约 14 MB，首次下载时间取决于 GitHub 连通性；失败会明确退出，可以重新执行安装命令。没有向主站增加 npm 运行依赖。
+安装器先校验 `.runtime/drpy` 中的引擎和 SQLite WASM。两份文件校验通过时可离线安装。首次安装或文件损坏时，安装器通过 `curl` 匿名拉取 MQTV 已发布镜像中约 4.5 MB 的压缩层，用 `tar` 读取需要的文件。压缩层和各文件均按固定的 SHA-256 校验。这个过程无需 Docker 或 GitHub 登录。
 
 也可以独立运行引擎：`npm run drpy:start`。这时主站和引擎必须配置相同的 `DRPY_API_KEY`，主站还需 `DRPY_ENABLED=1`、`DRPY_BASE_URL=http://127.0.0.1:5757`。联合启动命令会自动设置这些值。
 
@@ -41,7 +41,9 @@ bash scripts/deploy-docker.sh
 
 首次创建 `.env` 时，脚本自动设置 `DRPY_ENABLED=1`、`COMPOSE_PROFILES=drpy` 和独立随机 `DRPY_API_KEY`，同时构建主站与引擎。已有 `.env` 需自行确认这三项配置。服务器默认 `18080` 映射主站的 `8080`；也可传入其他端口，例如 `bash scripts/deploy-docker.sh 19080`。
 
-`Dockerfile.drpy` 固定 Node 22 并安装引擎。主站连接 Compose 内部的 `http://drpy:5757`，引擎端口不发布到宿主机。手动从源码构建可使用 `docker compose -f docker-compose.yml -f docker-compose.build.yml --profile drpy up -d --build --wait`；关闭引擎时不启用该 profile，并设置 `DRPY_ENABLED=0`。生产镜像与自动部署方式见 [部署说明](deployment.md)。
+`Dockerfile.drpy` 使用 Node 22，从固定摘要的旧镜像复制 JS 和 WASM，断网校验两份文件，并使用当前仓库的服务和规则。主站连接 Compose 内部的 `http://drpy:5757`，引擎端口不发布到宿主机。手动从源码构建可使用 `docker compose -f docker-compose.yml -f docker-compose.build.yml --profile drpy up -d --build --wait`。关闭引擎时不启用该 profile，并设置 `DRPY_ENABLED=0`。生产镜像与自动部署方式见 [部署说明](deployment.md)。
+
+**清理 GHCR 时请保留 `mqtv-drpy:sha-c80aa30c4a7b9ac5264f1d4f5881f67b67d5ca7b` 对应的镜像版本。** 两种安装方式都依赖这份归档。更换归档时需同步更新 `Dockerfile.drpy` 的镜像摘要和 `scripts/install-drpy.mjs` 的层摘要，并核对文件校验值。原始版本及许可证见 [NOTICE](../services/drpy/upstream/NOTICE.md)。
 
 ## 当前支持范围
 

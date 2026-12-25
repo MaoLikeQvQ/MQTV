@@ -1,58 +1,78 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const revision = '295f2b7047e14122d542a7736cb931e81abcf85c';
-const artifacts = [
-  ['drpy-node-bundle/libs/localDsCore.bundled.js', 'libs/localDsCore.bundled.js', '52131f413d263f151a184abf5b2b618ac598e8206736888b58cc736de6f5e7e2', 14198789],
-  ['drpy-node-bundle/libs/node-sqlite3-wasm.wasm', 'libs/node-sqlite3-wasm.wasm', '4603de9d79f4fa3ed837f0d3658ddd2f20f27159e47ef120cb36c3dc4d1ca18d', 1251966],
-];
 const target = path.join(root, '.runtime/drpy');
-const download = promisify(execFile);
-await mkdir(path.join(target, 'libs'), { recursive: true });
-for (const [upstream, local, expected, size] of artifacts) {
-  const file = path.join(target, local);
+const revision = '295f2b7047e14122d542a7736cb931e81abcf85c';
+// Dockerfile.drpy 中固定的 MQTV c80aa30 镜像的引擎层。裸机安装仅需这一层。
+const repository = 'maolikeqvq/mqtv-drpy';
+const layerDigest = 'a910e39abd3c15d50fcf9b7fa495aac5aef6bb6da8915afe593efc07dddfb1c6';
+const artifacts = [
+  ['libs/localDsCore.bundled.js', '52131f413d263f151a184abf5b2b618ac598e8206736888b58cc736de6f5e7e2'],
+  ['libs/node-sqlite3-wasm.wasm', '4603de9d79f4fa3ed837f0d3658ddd2f20f27159e47ef120cb36c3dc4d1ca18d'],
+];
+
+function sha256(data) {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function downloadLayer() {
+  const curl = [
+    '-q', '--fail', '--location', '--http1.1', '--proto', '=https', '--proto-redir', '=https',
+    '--retry', '2', '--retry-all-errors', '--retry-delay', '1', '--silent', '--show-error',
+    '--connect-timeout', '15', '--max-time', '90',
+  ];
+  const auth = execFileSync('curl', [...curl, `https://ghcr.io/token?service=ghcr.io&scope=repository:${repository}:pull`]);
+  const { token } = JSON.parse(auth);
+  if (typeof token !== 'string' || !token || /[\r\n]/.test(token)) throw new Error('无法获取 GHCR 公开镜像的拉取令牌');
+  // 匿名拉取令牌通过 stdin 传入，不写进命令行或临时文件。
+  const layer = execFileSync('curl', [...curl, '--header', '@-', `https://ghcr.io/v2/${repository}/blobs/sha256:${layerDigest}`], {
+    input: `Authorization: Bearer ${token}\n`,
+    maxBuffer: 6 * 1024 * 1024,
+  });
+  if (sha256(layer) !== layerDigest) throw new Error('drpy 引擎层 SHA-256 校验失败');
+  return layer;
+}
+
+async function installMissing(missing) {
+  const layer = downloadLayer();
+  const staging = await mkdtemp(path.join(target, '.install-'));
   try {
-    if (createHash('sha256').update(await readFile(file)).digest('hex') === expected) {
+    // 只读取已知的两个文件。全部校验通过后，再替换缺失或不完整的缓存。
+    for (const [local, expected] of missing) {
+      const content = execFileSync('tar', ['-xOzf', '-', `app/.runtime/drpy/${local}`], {
+        input: layer, maxBuffer: 16 * 1024 * 1024,
+      });
+      if (sha256(content) !== expected) throw new Error(`drpy checksum mismatch: ${local}`);
+      await writeFile(path.join(staging, path.basename(local)), content);
+    }
+    for (const [local] of missing) {
+      await rename(path.join(staging, path.basename(local)), path.join(target, local));
+      console.info(`[drpy] installed ${local}`);
+    }
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+}
+
+await mkdir(path.join(target, 'libs'), { recursive: true });
+const missing = [];
+for (const artifact of artifacts) {
+  const [local, expected] = artifact;
+  try {
+    if (sha256(await readFile(path.join(target, local))) === expected) {
       console.info(`[drpy] verified ${local}`);
       continue;
     }
-  } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  const temporary = `${file}.tmp`;
-  const partSize = 512 * 1024;
-  const parts = Array.from({ length: Math.ceil(size / partSize) }, (_, i) => `${temporary}.${i}`);
-  const buffers = new Array(parts.length);
-  console.info(`[drpy] downloading ${local}`);
-  try {
-    // 原站完整大文件连接在本机多次超时，分段缩短连接时间；最终仍验证完整摘要。
-    for (let index = 0; index < parts.length; index += 4) {
-      const batch = await Promise.allSettled(parts.slice(index, index + 4).map(async (part, offset) => {
-        const i = index + offset;
-        const start = i * partSize;
-        const end = Math.min(size - 1, start + partSize - 1);
-        await download('curl', ['--fail', '--location', '--http1.1', '--proto', '=https', '--proto-redir', '=https',
-          '--retry', '2', '--retry-all-errors', '--retry-delay', '1', '--silent', '--show-error',
-          '--connect-timeout', '15', '--max-time', '60', '--range', `${start}-${end}`, '--output', part,
-          `https://raw.githubusercontent.com/Hululu007/drpy-node/${revision}/${upstream}`]);
-        const content = await readFile(part);
-        if (content.length !== end - start + 1) throw new Error(`drpy download range mismatch: ${local}`);
-        buffers[i] = content;
-      }));
-      const failed = batch.find((result) => result.status === 'rejected');
-      if (failed) throw failed.reason;
-      console.info(`[drpy] ${local}: ${Math.min(index + 4, parts.length)}/${parts.length} parts`);
-    }
-    const content = Buffer.concat(buffers);
-    if (createHash('sha256').update(content).digest('hex') !== expected) throw new Error(`drpy checksum mismatch: ${local}`);
-    await writeFile(temporary, content);
-    await rename(temporary, file);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
   }
-  finally { await Promise.all([temporary, ...parts].map((part) => rm(part, { force: true }))); }
-  console.info(`[drpy] installed ${local}`);
+  if (process.argv.includes('--verify-only')) throw new Error(`drpy file missing or checksum mismatch: ${local}`);
+  missing.push(artifact);
 }
+if (missing.length) await installMissing(missing);
 await writeFile(path.join(target, 'package.json'), '{"type":"module"}\n');
 console.info(`[drpy] pinned upstream ${revision}; run npm run drpy:start`);

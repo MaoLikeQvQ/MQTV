@@ -1,12 +1,17 @@
+# c80aa30 只发布过 amd64 镜像。仅复制通用的 JS 和 WASM，不执行旧镜像中的程序。
+ARG ENGINE_PLATFORM=linux/amd64
+FROM --platform=${ENGINE_PLATFORM} ghcr.io/maolikeqvq/mqtv-drpy@sha256:75c328a709c586aa8ae6bf6f253395b94df63ad181cf6e7069106449232d3cd5 AS engine
+
 FROM node:22-alpine
 WORKDIR /app
-RUN apk add --no-cache curl
+RUN mkdir -p .runtime/drpy/libs && chown -R node:node .runtime
+COPY --from=engine /app/.runtime/drpy/libs/localDsCore.bundled.js \
+    /app/.runtime/drpy/libs/node-sqlite3-wasm.wasm ./.runtime/drpy/libs/
 COPY scripts/install-drpy.mjs ./scripts/install-drpy.mjs
-RUN node scripts/install-drpy.mjs
+USER node
+RUN --network=none node scripts/install-drpy.mjs --verify-only
 COPY services/drpy ./services/drpy
 COPY LICENSE ./LICENSE
-RUN chown -R node:node /app/.runtime
-USER node
 ENV NODE_ENV=production
 ENV DRPY_HOST=0.0.0.0
 EXPOSE 5757
